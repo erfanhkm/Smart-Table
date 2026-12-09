@@ -21,6 +21,9 @@ const TOKEN_TTL_DAYS = 7;
 // bump them, a success clears the per-email counter, and the per-IP key
 // goes through the shared normalizeIp (/64 grouping, F5-5) so IPv6
 // rotation no longer hands out a fresh bucket per address.
+// FPA-02 H1: the peek is backed by an in-flight reservation (see
+// loginInFlight below) — without it, a parallel burst all passed the
+// peek during the awaited scrypt and the limit never engaged.
 // (Single-process; a distributed limiter comes with production hardening.)
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 const loginAttemptsByEmail = new Map<string, { count: number; resetAt: number }>();
@@ -34,10 +37,43 @@ setInterval(() => {
   for (const [k, v] of loginAttemptsByEmail) if (now >= v.resetAt) loginAttemptsByEmail.delete(k);
 }, 60 * 1000).unref();
 
-function peekAllowed(map: Map<string, { count: number; resetAt: number }>, key: string): boolean {
+function failureCount(map: Map<string, { count: number; resetAt: number }>, key: string): number {
   const e = map.get(key);
-  if (!e || Date.now() >= e.resetAt) return true;
-  return e.count < LOGIN_LIMIT;
+  if (!e || Date.now() >= e.resetAt) return 0;
+  return e.count;
+}
+
+// FPA-02 H1: peek-then-bump-after-scrypt was racy — a parallel burst all
+// passed the peek before the first failure landed, collapsing the
+// per-email limit to the global per-IP limiter. Attempts now RESERVE a
+// slot in both buckets before the first await: in-flight attempts count
+// toward the limit while they run, the reservation is released when the
+// attempt settles, and only a real failure converts into a counted bump
+// (bumpFailure below, unchanged). Successes still never count (C3-6-3).
+const loginInFlight = new Map<string, number>();
+
+function inFlight(bucket: string, key: string): number {
+  return loginInFlight.get(`${bucket}:${key}`) ?? 0;
+}
+
+function loginAllowed(ipKey: string, emailKey: string): boolean {
+  return (
+    failureCount(loginAttempts, ipKey) + inFlight('ip', ipKey) < LOGIN_LIMIT &&
+    failureCount(loginAttemptsByEmail, emailKey) + inFlight('email', emailKey) < LOGIN_LIMIT
+  );
+}
+
+function reserveLogin(ipKey: string, emailKey: string): void {
+  loginInFlight.set(`ip:${ipKey}`, inFlight('ip', ipKey) + 1);
+  loginInFlight.set(`email:${emailKey}`, inFlight('email', emailKey) + 1);
+}
+
+function releaseLogin(ipKey: string, emailKey: string): void {
+  for (const k of [`ip:${ipKey}`, `email:${emailKey}`]) {
+    const n = (loginInFlight.get(k) ?? 0) - 1;
+    if (n <= 0) loginInFlight.delete(k);
+    else loginInFlight.set(k, n);
+  }
 }
 
 function bumpFailure(map: Map<string, { count: number; resetAt: number }>, key: string): void {
@@ -83,61 +119,71 @@ export async function portalRoutes(app: FastifyInstance): Promise<void> {
     const emailKey = email || '-';
     // v0.10.5 (C3-6-3): peek first — a blocked caller is refused WITHOUT
     // extending either counter, and only real failures bump them below.
-    if (!peekAllowed(loginAttempts, ipKey) || !peekAllowed(loginAttemptsByEmail, emailKey)) {
+    // FPA-02 H1: the peek also counts in-flight reservations (see
+    // reserveLogin) so a parallel burst can't all slip past it.
+    if (!loginAllowed(ipKey, emailKey)) {
       return reply.code(429).send({ error: 'too many failed login attempts, try again in a few minutes' });
     }
     if (!email || !password || email.length > 320 || password.length > 200) {
       throw badRequest('email and password are required');
     }
 
-    const u = await query<PortalUser>(
-      `SELECT id, email, password_hash, role, location_id, must_change_password FROM portal_users WHERE email = $1`,
-      [email],
-    );
-    const user = u.rows[0];
-    // Always run scrypt — against the dummy hash when the email is unknown —
-    // so timing does not reveal which emails exist (v0.6.4).
-    const form = await verifyPasswordForm(password, user ? user.password_hash : DUMMY_PASSWORD_HASH);
-    if (form === null || !user) {
-      bumpFailure(loginAttempts, ipKey);
-      bumpFailure(loginAttemptsByEmail, emailKey);
-      throw unauthorized('invalid email or password');
-    }
-    // Success: past failures against this email stop counting (the owner
-    // typo'd a few times, then got in — no lingering lockout debt).
-    loginAttemptsByEmail.delete(emailKey);
-    // v0.10.4 (C3-5-5b): a 'raw' match means the stored hash predates the
-    // F5-21 NFC normalization — upgrade it in place so this account verifies
-    // through the fast NFC path from now on. Best-effort: a failed rehash
-    // must never fail a valid login (the raw fallback will match again).
-    if (form === 'raw') {
-      await query(`UPDATE portal_users SET password_hash = $1 WHERE id = $2`, [
-        await hashPassword(password),
-        user.id,
-      ]).catch((e) => req.log.warn({ err: e }, 'password rehash on login failed'));
-    }
+    // Reserve BEFORE the first await (the user lookup + scrypt below):
+    // from here until the finally, this attempt occupies a slot in both
+    // buckets, so concurrent attempts see the limit as already spent.
+    reserveLogin(ipKey, emailKey);
+    try {
+      const u = await query<PortalUser>(
+        `SELECT id, email, password_hash, role, location_id, must_change_password FROM portal_users WHERE email = $1`,
+        [email],
+      );
+      const user = u.rows[0];
+      // Always run scrypt — against the dummy hash when the email is unknown —
+      // so timing does not reveal which emails exist (v0.6.4).
+      const form = await verifyPasswordForm(password, user ? user.password_hash : DUMMY_PASSWORD_HASH);
+      if (form === null || !user) {
+        bumpFailure(loginAttempts, ipKey);
+        bumpFailure(loginAttemptsByEmail, emailKey);
+        throw unauthorized('invalid email or password');
+      }
+      // Success: past failures against this email stop counting (the owner
+      // typo'd a few times, then got in — no lingering lockout debt).
+      loginAttemptsByEmail.delete(emailKey);
+      // v0.10.4 (C3-5-5b): a 'raw' match means the stored hash predates the
+      // F5-21 NFC normalization — upgrade it in place so this account verifies
+      // through the fast NFC path from now on. Best-effort: a failed rehash
+      // must never fail a valid login (the raw fallback will match again).
+      if (form === 'raw') {
+        await query(`UPDATE portal_users SET password_hash = $1 WHERE id = $2`, [
+          await hashPassword(password),
+          user.id,
+        ]).catch((e) => req.log.warn({ err: e }, 'password rehash on login failed'));
+      }
 
-    const token = randomBytes(32).toString('hex');
-    await query(
-      `INSERT INTO portal_tokens(token_hash, user_id, expires_at)
-       VALUES ($1, $2, now() + ($3 || ' days')::interval)`,
-      [hashToken(token), user.id, String(TOKEN_TTL_DAYS)],
-    );
-    // Opportunistic cleanup of expired tokens.
-    await query(`DELETE FROM portal_tokens WHERE expires_at <= now()`);
+      const token = randomBytes(32).toString('hex');
+      await query(
+        `INSERT INTO portal_tokens(token_hash, user_id, expires_at)
+         VALUES ($1, $2, now() + ($3 || ' days')::interval)`,
+        [hashToken(token), user.id, String(TOKEN_TTL_DAYS)],
+      );
+      // Opportunistic cleanup of expired tokens.
+      await query(`DELETE FROM portal_tokens WHERE expires_at <= now()`);
 
-    return {
-      token,
-      user: {
-        email: user.email,
-        role: user.role,
-        location_id: user.location_id,
-        // v0.10.5 (C3-6-5): a provisioned owner still runs on the one-time
-        // temporary password until they change it — the portal UI forces
-        // the change screen on this flag.
-        must_change_password: user.must_change_password === true,
-      },
-    };
+      return {
+        token,
+        user: {
+          email: user.email,
+          role: user.role,
+          location_id: user.location_id,
+          // v0.10.5 (C3-6-5): a provisioned owner still runs on the one-time
+          // temporary password until they change it — the portal UI forces
+          // the change screen on this flag.
+          must_change_password: user.must_change_password === true,
+        },
+      };
+    } finally {
+      releaseLogin(ipKey, emailKey);
+    }
   });
 
   // Authenticated: change the caller's password (v0.10.5, C3-6-5). The
