@@ -184,7 +184,11 @@ function mapDetail(order: AnyObj): PosCheckDetail {
     amountCents: Math.round(li?.price ?? 0),
   }));
   const totalCents = order?.total ?? rawItems.reduce((sum, li) => sum + Math.round(li?.price ?? 0), 0);
-  const paid = mapTenders(order).reduce((sum, t) => sum + t.amountCents, 0);
+  // FPA-13 H1: amountCents is tip-INCLUSIVE (F2-13) while totalCents is
+  // the bare bill — paid-toward-the-bill must net each tender's tip out,
+  // or the tip is subtracted from the bill a second time and
+  // remainingCents comes out short by the tip total.
+  const paid = mapTenders(order).reduce((sum, t) => sum + t.amountCents - (t.tipCents ?? 0), 0);
   return {
     id: String(order?.id ?? ''),
     items,
