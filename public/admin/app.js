@@ -1,4 +1,4 @@
-// Smart Table — Founder Admin (v0.10.11)
+// Smart Table — Founder Admin (v0.10.12)
 (function () {
   const $ = (id) => document.getElementById(id);
   const TOKEN_KEY = 'st_admin_token';
