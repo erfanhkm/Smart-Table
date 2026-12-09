@@ -166,7 +166,11 @@ async function reconcileRow(p: PendingRow): Promise<'reconciled' | 'failed' | 'p
       // total is proof of payment; remainingCents alone was the only
       // voice before. (For Square the adapter's remaining is already
       // tender-aware since C3-1-1; this guards the other adapters.)
-      const tenderSum = detail.tenders.reduce((s: number, t: PosTender) => s + t.amountCents, 0);
+      // FPA-11 H1: tender amountCents is tip-INCLUSIVE (F2-13) while
+      // totalCents is the bare bill — coverage must net each tender's
+      // tip out (the same netting as square.ts orderTenderRemaining),
+      // or a check closes short-paid by the amount of the tips.
+      const tenderSum = detail.tenders.reduce((s: number, t: PosTender) => s + t.amountCents - (t.tipCents ?? 0), 0);
       const closed =
         detail.remainingCents <= 0 ||
         (canSeeTenders && detail.totalCents > 0 && tenderSum >= detail.totalCents);
