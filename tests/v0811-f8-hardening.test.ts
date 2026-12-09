@@ -49,11 +49,23 @@ describe('v0.8.11 F8 guest hardening', () => {
   });
 
   it('F8-6: the order key survives unknown outcomes and is cart-bound', () => {
-    assert.ok(src.includes('[400, 401, 403, 404, 422].includes(res.status)'), 'key dropped only on definitive 4xx');
-    assert.ok(src.includes('function loadOrderKey()') && src.includes('function dropOrderKey()'), 'guarded storage helpers');
-    assert.ok(src.includes('localStorage.getItem(\'st_order_key_\' + tableToken)'), 'localStorage, not sessionStorage');
+    // FPA-18 H3 superseded the single signature-bound slot with an
+    // unresolved-BATCH record: the survive-unknown-outcomes
+    // discipline is unchanged, but a stored batch is now resolved
+    // (re-sent under its original key) rather than replaced when the
+    // cart changes. (FIX-B1 M2 then widened the definitive list to
+    // the standing-rule predicate — see the pins below.)
+    // FIX-B1 M2: the fixed list became the standing rule as a
+    // predicate — any 4xx except 408/429, and except 409, which on
+    // this server's order route means "already being processed".
+    assert.ok(src.includes('function isDefinitiveOrderStatus(status)'), 'definitive-status predicate exists');
+    assert.ok(src.includes('status !== 408 && status !== 429 && status !== 409'), '408/429/409 are never definitive');
+    assert.ok(src.includes('isDefinitiveForBatch(res.status, batch)'), 'per-batch predicate gates the drop (FIX-B1 R2 L2: a migrated record\'s 400 is unknown)');
+    assert.ok(src.includes('function loadOrderBatch()') && src.includes('function dropOrderBatch()'), 'guarded storage helpers');
+    assert.ok(src.includes('localStorage.getItem(\'st_order_batch_\' + tableToken)'), 'localStorage, not sessionStorage');
     assert.ok(!src.includes('sessionStorage.getItem(cartKey)'), 'old sessionStorage shape is gone');
-    assert.ok(src.includes('rec.sig === sig'), 'a changed cart mints a new key');
+    assert.ok(src.includes('batchSig(stored.items) === cartSig()'), 'an unchanged cart re-sends its stored batch');
+    assert.ok(src.includes('resolveOrderBatch(stored)'), 'a changed cart resolves the stored batch first, never abandons it');
   });
 
   it('F8-7: provider hosts are allow-listed before card data moves', () => {
@@ -103,7 +115,7 @@ describe('v0.8.11 F8 guest hardening', () => {
     assert.ok(src.includes('rel="noopener noreferrer"'), 'review link hardened');
     assert.ok(src.includes('let receiptEmailSending = false'), 'receipt email double-tap guard');
     assert.ok(src.includes("receiptPrintState === 'failed' || receiptPrintState === 'unavailable'"), 'failed print offers a retry');
-    assert.ok(html.includes('/t/app.js?v=0.10.11'), 'guest script is version-pinned against the CDN cache');
+    assert.ok(html.includes('/t/app.js?v=0.10.12'), 'guest script is version-pinned against the CDN cache');
   });
 
   it('i18n: all five languages keep identical keys and placeholders', () => {
@@ -111,7 +123,7 @@ describe('v0.8.11 F8 guest hardening', () => {
     const block = src.slice(start + 'const I18N = '.length, src.indexOf('};', start) + 1);
     const I18N = eval('(' + block + ')') as Record<string, Record<string, string>>;
     const base = Object.keys(I18N.en).sort();
-    assert.equal(base.length, 131, '131 keys after the 17 C3-8 additions');
+    assert.equal(base.length, 138, '138 keys after the FIX-B1 additions (orderAskServer/orderPartSent/orderRestBlocked) + FIX-B1 R2 additions (orderRestUnknown/orderClearBatch)');
     for (const lang of Object.keys(I18N)) {
       assert.deepEqual(Object.keys(I18N[lang]).sort(), base, `${lang} key set matches en`);
       for (const k of base) {

@@ -52,6 +52,12 @@ let paySeq = 0;
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 }
+// A live ACTIVE subscription's charged-through date, relative to today so
+// the fixture never goes stale (effectivePlan treats a charged-through
+// date more than 3 days in the past as lapsed).
+function chargedThroughFuture(): string {
+  return new Date(Date.now() + 30 * 24 * 60 * 60_000).toISOString().slice(0, 10);
+}
 function orderObj(id: string) {
   const total = orderTotals[id] ?? 1200;
   const paid = orderPaid[id] ?? 0;
@@ -74,7 +80,7 @@ function installFetch() {
     }
     if (url.includes('/v2/subscriptions/search')) return json({ subscriptions: [] });
     if (/\/v2\/subscriptions$/.test(url) && method === 'POST') {
-      return json({ subscription: { id: 'SUB1', status: 'ACTIVE', charged_through_date: '2026-12-01' } });
+      return json({ subscription: { id: 'SUB1', status: 'ACTIVE', charged_through_date: chargedThroughFuture() } });
     }
     if (url.includes('/v2/catalog/object')) {
       return json({ catalog_object: { id: body?.object?.type === 'SUBSCRIPTION_PLAN' ? 'PLAN1' : 'VAR1' } });

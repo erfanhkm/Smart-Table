@@ -107,6 +107,29 @@ describe('v0.4.2 GET /api/checks/:ref auth', () => {
     assert.equal(JSON.parse(res.body).total_cents, 10000);
   });
 
+  // FIX-B1 M3 (the merge-blocking question on the FPA-16 H1 fix): the
+  // dashboard drawer calls this route with the shared staff token and
+  // NO location_id anywhere (unlike the record-cash POST, whose route
+  // enforces F6-12 scoping). Settled from source — customer.ts's staff
+  // branch resolves via loadCheckRow(ref) with no scope and never
+  // reads location_id — and pinned here: 200 + the bare billView shape
+  // the dashboard consumes (top-level fields, NOT a { check } wrapper;
+  // external_check_ref present for recordCash).
+  it('FIX-B1 M3: staff token without location_id -> 200 with the bare billView shape', async () => {
+    const res = await get('/api/checks/SQORDR1', { authorization: 'Bearer test-staff-token' });
+    assert.equal(res.statusCode, 200);
+    const body = JSON.parse(res.body);
+    assert.equal(body.check, undefined, 'response is the bill itself, not wrapped in { check }');
+    assert.equal(body.external_check_ref, 'SQORDR1', 'canonical ref present for recordCash');
+    assert.equal(body.square_order_id, 'SQORDR1');
+    assert.equal(body.total_cents, 10000);
+    assert.equal(body.remaining_cents, 10000);
+    assert.equal(body.currency, 'CAD');
+    assert.equal(body.pos_state, 'OPEN', 'pos_state rides along at the top level');
+    assert.ok(Array.isArray(body.items), 'items array present');
+    assert.ok(Array.isArray(body.tenders), 'tenders array present');
+  });
+
   it('portal token of the owning location -> 200', async () => {
     const res = await get('/api/checks/SQORDR1', { authorization: `Bearer ${OWN_TOKEN}` });
     assert.equal(res.statusCode, 200);
