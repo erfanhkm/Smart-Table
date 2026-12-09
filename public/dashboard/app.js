@@ -1,14 +1,14 @@
-// Smart Table — Staff Dashboard (v0.10.11)
+// Smart Table — Staff Dashboard (v0.10.12)
 'use strict';
 // ---------------------------------------------------------------------------
 // Smart Table — staff dashboard. API contract (current backend), all staff calls need `Authorization: Bearer <STAFF_API_TOKEN>`:
 //   GET  /api/locations                          -> { locations:[{id,square_location_id,name,currency}] }
-//   GET  /api/dashboard/overview?location_id=    -> { tables:[{id,name,state,qr_token,open_order_id,paid_cents}], waiter_calls:[{id,table_id,table_name,created_at}] }
+//   GET  /api/dashboard/overview?location_id=    -> { tables:[{id,name,state,open_order_id,paid_cents}], waiter_calls:[{id,table_id,table_name,created_at}] }  (no qr_token: guest credential, C-2)
 //   GET  /api/dashboard/metrics?location_id=&days= -> { settled_checks, avg_settlement_secs|null, avg_waiter_response_secs|null, answered_calls, open_calls }
 //   GET  /api/square-open-orders?location_id=    -> { orders:[{id,total_money:{amount,currency},state,created_at,items:string}] }
 //   POST /api/tables | /:id/link-check {square_order_id} | /:id/free | /:id/ack-call ; GET /api/tables/:id/qr (PNG)
 //   POST /api/checks/:squareOrderId/record-external-payment <- { mode, amount_cents, tip_cents, idempotency_key(UUID v4) }
-//   public: GET /api/t/:qr_token -> bill of the table's open check
+//   GET  /api/checks/:ref (staff token)          -> bill of the table's open check (ref = overview's open_order_id)
 //   errors: { error:<message>, code?:<machine code> }
 // ---------------------------------------------------------------------------
 const TOKEN_KEY = 'smart_table_staff_token';
@@ -201,10 +201,17 @@ function renderWaiterCalls() {
 }
 
 // ---- drawer -------------------------------------------------------------------
-async function fetchTableBill(t) { // public endpoint: no staff token needed
-    const res = await fetch(`/api/t/${encodeURIComponent(t.qr_token)}`);
+async function fetchTableBill(t) {
+    // FPA-16 H1: the overview payload deliberately carries NO qr_token
+    // (it is the table's guest credential, C-2) — it carries
+    // open_order_id, the table's open check ref. The bill comes from
+    // the authenticated GET /api/checks/:ref (staff token; the server
+    // scopes it), whose response IS the bill (billView shape), not a
+    // { check } wrapper. With no open check there is no bill.
+    if (!t.open_order_id) return null;
+    const res = await apiCall(`/api/checks/${encodeURIComponent(t.open_order_id)}`);
     if (!res.ok) throw new Error((await readError(res)).message);
-    return (await res.json()).check || null;
+    return await res.json();
 }
 
 // C3-8 (L18): a drawer fetch is stamped with a sequence token — two
@@ -316,7 +323,10 @@ async function recordCash() {
     try {
         const bill = await fetchTableBill(selectedTable).catch(() => null);
         if (!bill) return alert('No active check linked to this table.');
-        const sig = `${bill.square_order_id}|${cents}`;
+        // FPA-16 H1: record against the check's canonical POS ref (the
+        // route resolves external_check_ref or the legacy Square id).
+        const billRef = bill.external_check_ref || bill.square_order_id;
+        const sig = `${billRef}|${cents}`;
         let a = loadCash(sig);
         if (!a || a.sig !== sig) {
             // fresh attempt: validate against the live balance and confirm with the human
@@ -325,9 +335,11 @@ async function recordCash() {
             a = { sig, key: uuid() };
             saveCash(a);
         }
-        const res = await apiCall(`/api/checks/${encodeURIComponent(bill.square_order_id)}/record-external-payment`, {
+        const res = await apiCall(`/api/checks/${encodeURIComponent(billRef)}/record-external-payment`, {
             method: 'POST',
-            body: JSON.stringify({ mode: 'custom', amount_cents: cents, tip_cents: 0, idempotency_key: a.key }),
+            // location_id: required for shared-staff-token callers (the
+            // server scopes the ref to this location, F6-12).
+            body: JSON.stringify({ mode: 'custom', amount_cents: cents, tip_cents: 0, idempotency_key: a.key, location_id: locId() }),
         });
         if (res.ok) { clearCash(sig); alert('Cash payment recorded.'); closeDrawer(); loadDashboardData(); return; }
         const err = await readError(res);
