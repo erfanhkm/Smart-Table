@@ -143,6 +143,16 @@ export async function refundPayment(input: {
   if (typeof key !== 'string' || key.length < 8 || key.length > 200) {
     throw badRequest('idempotency_key is required');
   }
+  // FPA-11 M1: a present-but-invalid amount (null / NaN / negative /
+  // non-integer / non-number at runtime) must never fall through to
+  // the default-to-remainder below — that default applies ONLY when
+  // amountCents is genuinely absent (undefined).
+  if (
+    input.amountCents !== undefined &&
+    (typeof input.amountCents !== 'number' || !Number.isSafeInteger(input.amountCents) || input.amountCents <= 0)
+  ) {
+    throw badRequest('amount_cents must be a positive integer');
+  }
 
   const payment = (await query<PaymentRow>(`SELECT * FROM payments WHERE id = $1`, [input.paymentRowId])).rows[0];
   if (!payment) throw notFound('payment not found');
