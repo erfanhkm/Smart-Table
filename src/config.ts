@@ -19,6 +19,19 @@ export const config = {
   appUrl: opt('APP_URL', 'http://localhost:3000').replace(/\/+$/, ''),
   databaseUrl: opt('DATABASE_URL'),
   usePgMem: opt('PG_MEM') === '1',
+  // Failover backup instances set BACKGROUND_JOBS=off. The billing sweep and
+  // the Square token-refresh sweep must run on exactly ONE instance: both
+  // origins share one database, and a duplicate token refresh can rotate a
+  // stored Square refresh token out from under the primary instance.
+  backgroundJobs: opt('BACKGROUND_JOBS', 'on') !== 'off',
+  // FPA-01 M2a: DB pool size is an env knob (POOL_MAX, default 10) — a busy
+  // multi-tenant instance can raise it without a code change.
+  poolMax: parseInt(opt('POOL_MAX', '10'), 10),
+  // FPA-01 M1: per-request handler deadline (REQUEST_DEADLINE_MS, default
+  // 30s). Fastify's requestTimeout only bounds RECEIVING a request; this
+  // value drives installRequestDeadline in index.ts, which destroys the
+  // socket when a handler overruns it.
+  requestDeadlineMs: parseInt(opt('REQUEST_DEADLINE_MS', '30000'), 10),
   // Behind a reverse proxy (TLS terminator / load balancer): trust X-Forwarded-*.
   // H2 fix: this is a HOP COUNT, not a boolean. trustProxy: true trusts every
   // hop, letting an attacker spoof X-Forwarded-For and get a fresh rate-limit
@@ -120,6 +133,8 @@ export type SafetyConfig = Pick<
   | 'port'
   | 'trustProxy'
   | 'isRender'
+  | 'poolMax'
+  | 'requestDeadlineMs'
 >;
 
 /**
@@ -166,6 +181,18 @@ export function assertSafeConfig(c: SafetyConfig = config, warn: (msg: string) =
   }
   if (!Number.isInteger(c.trustProxy) || c.trustProxy < 0 || c.trustProxy > 10) {
     problems.push('TRUST_PROXY_HOPS must be an integer between 0 and 10');
+  }
+  // FPA-01 M1/M2a: the new numeric knobs get the same NaN guard as PORT —
+  // a typo'd POOL_MAX would otherwise silently size the pool at NaN and a
+  // typo'd REQUEST_DEADLINE_MS would silently disable the deadline. The
+  // parser above always supplies both; `undefined` is tolerated here so
+  // partial config literals (older callers/tests) aren't rejected for a
+  // field they predate — a PRESENT value must be a valid integer.
+  if (c.poolMax !== undefined && (!Number.isInteger(c.poolMax) || c.poolMax < 1 || c.poolMax > 100)) {
+    problems.push('POOL_MAX must be an integer between 1 and 100');
+  }
+  if (c.requestDeadlineMs !== undefined && (!Number.isInteger(c.requestDeadlineMs) || c.requestDeadlineMs < 100 || c.requestDeadlineMs > 600_000)) {
+    problems.push('REQUEST_DEADLINE_MS must be an integer between 100 and 600000');
   }
   if (c.isProd) {
     if (c.usePgMem) problems.push('PG_MEM=1 is not allowed when NODE_ENV=production');

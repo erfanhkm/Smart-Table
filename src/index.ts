@@ -4,7 +4,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { assertSafeConfig, config } from './config.js';
-import { closePool } from './db.js';
+import { closePool, getPoolStats, tryWithAdvisoryLock } from './db.js';
 import { httpError } from './http.js';
 import { migrate } from './migrate.js';
 import { rateLimit } from './rate-limit.js';
@@ -26,6 +26,67 @@ import { refreshExpiringTokens } from './services/pos/token-refresh.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * FPA-01 M1: a REAL per-request deadline. Fastify's `requestTimeout`
+ * option only bounds how long the server waits to RECEIVE the full
+ * request — it does not ceiling handler runtime at all (the old F5-16
+ * comment claiming otherwise was wrong). This helper arms a timer per
+ * request; if the response has not finished by `ms`, the underlying
+ * socket is destroyed, so a wedged handler cannot hold its connection
+ * (and any transaction riding on it) open forever. The timer is cleared
+ * when the response finishes or the socket closes, so fast handlers are
+ * completely unaffected.
+ */
+export function installRequestDeadline(app: FastifyInstance, ms: number = config.requestDeadlineMs): void {
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  const timers = new WeakMap<object, NodeJS.Timeout>();
+  const clear = (req: object) => {
+    const t = timers.get(req);
+    if (t) {
+      clearTimeout(t);
+      timers.delete(req);
+    }
+  };
+  app.addHook('onRequest', async (req, reply) => {
+    const timer = setTimeout(() => {
+      try {
+        req.log.warn({ path: req.url.split('?')[0], deadlineMs: ms }, 'request deadline exceeded — destroying socket');
+        const raw = reply.raw as unknown as { socket?: { destroyed?: boolean; destroy: () => void }; destroy?: () => void; writableEnded?: boolean };
+        const socket = raw.socket ?? (req.raw as unknown as { socket?: { destroyed?: boolean; destroy: () => void } }).socket;
+        if (socket && !socket.destroyed) socket.destroy();
+        else if (!raw.writableEnded && typeof raw.destroy === 'function') raw.destroy();
+      } catch {
+        /* the socket is already gone — nothing left to enforce */
+      }
+    }, ms);
+    timer.unref?.();
+    timers.set(req, timer);
+    // Client disconnected early: the deadline no longer matters.
+    reply.raw.once?.('close', () => clear(req));
+  });
+  app.addHook('onResponse', async (req) => clear(req));
+}
+
+/**
+ * FPA-01 M2c: pg raises pool-acquire failures from connectionTimeoutMillis
+ * as a plain Error — there is no pg error code to key on, so the message
+ * is the signal. FB2-C M1: the messages matched are the ones the
+ * installed pg-pool actually emits (see isPoolTimeoutError).
+ */
+export function isPoolTimeoutError(err: { message?: unknown }): boolean {
+  // FB2-C M1: match the REAL messages the installed stack produces, not
+  // just the bare-Client one. Verified against node_modules/pg-pool:
+  // a queued acquire that waits past connectionTimeoutMillis fails with
+  // "timeout exceeded when trying to connect" (pg-pool/index.js), and a
+  // client whose connect phase times out dies with "Connection
+  // terminated due to connection timeout" (same file). "timeout
+  // expired" is the bare-pg-Client shape kept from before.
+  return (
+    typeof err?.message === 'string' &&
+    /timeout expired|timeout exceeded when trying to connect|connection terminated due to connection timeout/i.test(err.message)
+  );
+}
+
 export async function buildApp(opts: { logger?: boolean } = {}): Promise<FastifyInstance> {
   // Refuse to boot on an unsafe production configuration (see config.ts).
   assertSafeConfig();
@@ -35,9 +96,11 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
   // proxy-addr calls it from the closest hop (0) outward, trusting the first N.
   const hops = config.trustProxy;
   const app = Fastify({
-    // F5-16: an explicit ceiling on how long one request may run — a wedged
-    // handler otherwise holds its connection (and its transaction) open
-    // until a client or proxy gives up.
+    // F5-16 / FPA-01 M1 correction: requestTimeout only bounds how long
+    // the server waits to RECEIVE the full request (headers + body) — it
+    // never bounded handler runtime, despite the old comment here. The
+    // real per-request handler deadline is installRequestDeadline below
+    // (socket destroyed on overrun, config.requestDeadlineMs).
     requestTimeout: 30_000,
     // F-5: request logs must never contain guest table tokens — the /t/:token
     // path segment and the ?table_token= query value are bearer secrets.
@@ -74,6 +137,10 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
     trustProxy: hops > 0 ? (_addr: string, hop: number) => hop < hops : false,
   });
 
+  // FPA-01 M1: enforce the real per-request handler deadline (see the
+  // helper above and the corrected requestTimeout comment).
+  installRequestDeadline(app, config.requestDeadlineMs);
+
   // Keep the raw JSON body for Square webhook signature verification.
   // - empty body (e.g. POST with a JSON content-type header but no payload) => undefined body
   // - reviver drops "__proto__" keys so nothing downstream can be tricked by them
@@ -109,6 +176,17 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
       return reply
         .code(409)
         .send({ error: 'another operation is in progress — please retry', code: retryablePg[e.code] });
+    }
+    // FPA-01 M2c: a pool-acquire timeout (connectionTimeoutMillis) means
+    // the instance is saturated, not broken — it used to surface as a
+    // generic 500. Answer a retryable 503 with Retry-After so callers
+    // back off instead of hammering a full pool.
+    if (isPoolTimeoutError(e)) {
+      req.log.warn({ path: req.url.split('?')[0] }, 'DB pool acquire timeout — answered 503');
+      return reply
+        .code(503)
+        .header('Retry-After', '2')
+        .send({ error: 'service temporarily unavailable — please retry', code: 'pool_timeout' });
     }
     const status = typeof e.statusCode === 'number' && e.statusCode >= 400 ? e.statusCode : 500;
     if (status >= 500) {
@@ -229,10 +307,13 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
     // into the tight 20/min pay bucket, so a busy portal could lock
     // itself out of its own payment history.
     const pathname = req.url.split('?')[0];
-    const isPay =
-      req.method === 'POST' &&
-      (/^\/api\/checks\/[^/]+\/pay$/.test(pathname) ||
-        /^\/api\/checks\/[^/]+\/record-external-payment$/.test(pathname));
+    // FPA-01 M2d: record-external-payment is an AUTHENTICATED STAFF route
+    // (staffOnly, in routes/staff.ts) — it used to count against the
+    // venue's shared-IP guest pay bucket, so a busy cashier recording
+    // cash payments could starve real guest payments on the same NAT IP.
+    // Only the guest pay route belongs in the tight pay bucket; the staff
+    // route stays under the general limiter below.
+    const isPay = req.method === 'POST' && /^\/api\/checks\/[^/]+\/pay$/.test(pathname);
     await (isPay ? payLimiter : generalLimiter)(req, reply);
   });
 
@@ -262,7 +343,10 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
 
   // F-11: healthz reports liveness only — the Square environment is
   // deployment detail that doesn't belong on a public endpoint.
-  app.get('/healthz', async () => ({ ok: true }));
+  // FPA-01 M2b: pool occupancy joins it (counts only, no tenant or
+  // connection detail) so saturation is visible before it becomes
+  // acquire timeouts.
+  app.get('/healthz', async () => ({ ok: true, pool: await getPoolStats() }));
 
   // Apple Pay domain verification (v0.3 wallets). Square issues this file per
   // domain when the merchant registers the domain for Apple Pay on the web;
@@ -392,8 +476,8 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
       clearInterval(t);
     }
   });
-  if (!config.usePgMem) {
-    const runBilling = () =>
+  if (!config.usePgMem && config.backgroundJobs) {
+    const runBillingUnlocked = () =>
       // F2-1: refresh every stored subscription from Square FIRST — plan
       // decisions below (and every guest payment) read the stored state,
       // and a renewal nobody looked at must not flip a subscriber to
@@ -422,12 +506,25 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
           }
         })
         .catch((e) => app.log.error(e, '[billing] stuck fee-charge resolver failed'));
+    // FPA-01 M3: BACKGROUND_JOBS=off stops a KNOWN backup instance, but
+    // nothing stopped two job-enabled instances (a deploy overlap, a
+    // misconfigured second service) from running the same sweep at once
+    // against the shared database — a duplicate token refresh can rotate
+    // a stored Square refresh token out from under the other instance.
+    // Both sweeps now run under a try-advisory-lock: the loser SKIPS the
+    // run (null) instead of queueing or duplicating the work.
+    const runBilling = () =>
+      tryWithAdvisoryLock('smart-table-billing-sweep', runBillingUnlocked, { runIfUnsupported: true })
+        .then((r) => {
+          if (r === null) app.log.info('[billing] sweep skipped — another instance holds the lock');
+        })
+        .catch((e) => app.log.error(e, '[billing] sweep lock acquisition failed'));
     backgroundTimers.push(setTimeout(runBilling, 60_000).unref());
     backgroundTimers.push(setInterval(runBilling, 6 * 60 * 60 * 1000).unref());
     // D-7 backstop: refresh Square OAuth tokens before they expire (the
     // on-demand refresh in getLocationPos is the primary path; this sweep
     // catches idle restaurants and logs unrefreshable credentials).
-    const runTokenRefresh = () =>
+    const runTokenRefreshUnlocked = () =>
       refreshExpiringTokens()
         .then((r) => {
           if (r.refreshed > 0 || r.failed > 0 || r.unrefreshable > 0) {
@@ -435,6 +532,13 @@ export async function buildApp(opts: { logger?: boolean } = {}): Promise<Fastify
           }
         })
         .catch((e) => app.log.error(e, '[token-refresh] sweep failed'));
+    // FPA-01 M3: same cross-instance try-lock guard as runBilling above.
+    const runTokenRefresh = () =>
+      tryWithAdvisoryLock('smart-table-token-refresh-sweep', runTokenRefreshUnlocked, { runIfUnsupported: true })
+        .then((r) => {
+          if (r === null) app.log.info('[token-refresh] sweep skipped — another instance holds the lock');
+        })
+        .catch((e) => app.log.error(e, '[token-refresh] sweep lock acquisition failed'));
     backgroundTimers.push(setTimeout(runTokenRefresh, 90_000).unref());
     backgroundTimers.push(setInterval(runTokenRefresh, 6 * 60 * 60 * 1000).unref());
   }

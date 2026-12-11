@@ -32,7 +32,15 @@ export function squareErrorCode(e: SquareError): string | null {
 // Every Square ID that is interpolated into a URL path (or sent as an identifier)
 // must pass assertSquareId() first -> 400 before any network call, and is then
 // encodeURIComponent()'d. This closes `..%2F..%2Fv2%2Flocations` style traversal.
-const SQUARE_ID_RE = /^[A-Za-z0-9_-]+$/;
+// FPA-12 M1: two native Square id families carry a short lowercase namespace
+// prefix and a colon — cards on file are `ccof:…` and invoices are `inv:…`
+// (live-minted sandbox ids, NLC 2026-12-09). The original colon-less
+// allow-list rejected both, so disablePlatformCard and
+// retrievePlatformInvoice could never work with a real id (Square itself
+// accepts them). Allow ONE optional `prefix:` segment; the body charset is
+// unchanged, so slashes, dots, whitespace, control chars, extra colons and
+// empty segments are still rejected and the traversal guard keeps its teeth.
+const SQUARE_ID_RE = /^(?:[a-z]{2,8}:)?[A-Za-z0-9_-]+$/;
 const SQUARE_ID_MAX = 255;
 
 export function assertSquareId(id: unknown, label = 'id'): string {
@@ -340,7 +348,13 @@ export function squareAuthorizeUrl(state: string): string {
   // app_fee_money (our commission). Sellers who connected before this scope
   // was added must reconnect to grant it; until they do, the adapter's
   // fee-only retry drops the in-flight fee and it accrues instead.
-  const scopes = ['ORDERS_READ', 'ORDERS_WRITE', 'PAYMENTS_READ', 'PAYMENTS_WRITE', 'PAYMENTS_WRITE_ADDITIONAL_RECIPIENTS', 'MERCHANT_PROFILE_READ'].join('+');
+  // ITEMS_READ (FPA-12 M2): searchCatalogItems (POST /v2/catalog/search)
+  // requires it per Square's OAuth permissions reference — without it an
+  // OAuth-connected seller's menu pull fails 403 INSUFFICIENT_SCOPES. It
+  // stayed latent because the one connected location uses an
+  // all-permissions personal token rather than OAuth. Sellers who
+  // connected before this scope was added must reconnect to grant it.
+  const scopes = ['ORDERS_READ', 'ORDERS_WRITE', 'PAYMENTS_READ', 'PAYMENTS_WRITE', 'PAYMENTS_WRITE_ADDITIONAL_RECIPIENTS', 'ITEMS_READ', 'MERCHANT_PROFILE_READ'].join('+');
   const redirect = encodeURIComponent(`${config.appUrl}/api/oauth/callback`);
   return `${BASE}/oauth2/authorize?client_id=${encodeURIComponent(clientId)}&scope=${scopes}&session=false&state=${encodeURIComponent(state)}&redirect_uri=${redirect}`;
 }
@@ -586,6 +600,10 @@ export async function createPlatformSubscription(input: {
   planVariationId: string;
   cardId: string;
   locationId: string;
+  // FB2-B round 4 (R3-I2): the subscription this create supersedes —
+  // the one being replaced by a plan-variation swap, or the canceled
+  // one a re-subscribe replaces. See the key derivation below.
+  replacesSubscriptionId?: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
 }): Promise<any> {
   // v0.8.15 (C3-1-12): deterministic key derived from the subscription's
@@ -595,7 +613,17 @@ export async function createPlatformSubscription(input: {
   // instead of stacking a second one that bills the restaurant twice.
   // (Search-before-create in billing.ts remains the primary guard and
   // already fails closed, F2-8.)
-  const subKey = `st-sub-${createHash('sha256').update(`${input.customerId}:${input.planVariationId}:${input.cardId}:${input.locationId}`).digest('hex').slice(0, 32)}`;
+  // FB2-B round 4 (R3-I2): the key ALSO names the subscription being
+  // replaced. Without it, a tier flip A->B->A recomputed the FIRST
+  // create's exact key (same customer/variation/card/location), and
+  // Square's idempotent replay returned that original subscription —
+  // already canceled by the A->B swap — leaving the location pointing
+  // at a dead subscription while believing it had re-subscribed.
+  // Naming the replaced subscription keeps a RETRY of the same swap
+  // deterministic (it replaces the same id, so the key is unchanged
+  // and the lost-response replay still lands on the same replacement),
+  // while every NEW swap replaces a different id and gets a fresh key.
+  const subKey = `st-sub-${createHash('sha256').update(`${input.customerId}:${input.planVariationId}:${input.cardId}:${input.locationId}:${input.replacesSubscriptionId ?? ''}`).digest('hex').slice(0, 32)}`;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const data: any = await sq('POST', '/v2/subscriptions', {
     idempotency_key: subKey,

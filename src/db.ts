@@ -32,7 +32,8 @@ async function createPool(): Promise<Pool> {
   // are small DDL files (a future data-backfill migration must be chunked).
   const pool = new Pool({
     connectionString: config.databaseUrl,
-    max: 10,
+    // FPA-01 M2a: was hard-coded 10 — now the POOL_MAX env knob (config.poolMax).
+    max: config.poolMax,
     connectionTimeoutMillis: 5_000,
     idleTimeoutMillis: 30_000,
     options: '-c statement_timeout=15000 -c lock_timeout=10000 -c idle_in_transaction_session_timeout=60000',
@@ -60,6 +61,27 @@ export async function closePool(): Promise<void> {
 function getPool(): Promise<Pool> {
   if (!poolPromise) poolPromise = createPool();
   return poolPromise;
+}
+
+/**
+ * FPA-01 M2b: pool occupancy for /healthz — total / idle / waiting client
+ * counts plus the configured max, so saturation (waiting > 0) is visible
+ * before it turns into acquire timeouts. Never throws: a stats failure
+ * must not take the liveness probe down with it, so it degrades to zeros.
+ */
+export async function getPoolStats(): Promise<{ total: number; idle: number; waiting: number; max: number }> {
+  try {
+    const pool = await getPool();
+    const p = pool as Pool & { totalCount?: number; idleCount?: number; waitingCount?: number };
+    return {
+      total: p.totalCount ?? 0,
+      idle: p.idleCount ?? 0,
+      waiting: p.waitingCount ?? 0,
+      max: config.poolMax,
+    };
+  } catch {
+    return { total: 0, idle: 0, waiting: 0, max: config.poolMax };
+  }
 }
 
 export interface QueryResult<T> {
@@ -157,4 +179,21 @@ export async function withAdvisoryLock<T>(
   } finally {
     client.release(destroyClient);
   }
+}
+
+/**
+ * FPA-01 M3: explicit try-lock entry point for cross-instance sweep
+ * guards. withAdvisoryLock above ALREADY has try-lock semantics (it uses
+ * pg_try_advisory_lock and returns null instead of waiting when the lock
+ * is held), so this is a named alias, not a second implementation: a
+ * second instance SKIPS the run (null) instead of queueing behind the
+ * first. Callers pass { runIfUnsupported: true } so pg-mem tests, where
+ * advisory locks are unsupported, run the work unlocked.
+ */
+export async function tryWithAdvisoryLock<T>(
+  name: string,
+  fn: () => Promise<T>,
+  opts: { runIfUnsupported?: boolean } = {},
+): Promise<T | null> {
+  return withAdvisoryLock(name, fn, opts);
 }
