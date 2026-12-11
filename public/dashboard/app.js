@@ -1,4 +1,4 @@
-// Smart Table — Staff Dashboard (v0.10.12)
+// Smart Table — Staff Dashboard (v0.10.13)
 'use strict';
 // ---------------------------------------------------------------------------
 // Smart Table — staff dashboard. API contract (current backend), all staff calls need `Authorization: Bearer <STAFF_API_TOKEN>`:
