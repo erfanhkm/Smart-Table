@@ -153,11 +153,16 @@ describe('C3-6-1 + C3-6-5: provisioned restaurant connects Square; temp password
     const authUrl = JSON.parse(start.payload).url as string;
     const state = new URL(authUrl).searchParams.get('state');
     assert.ok(state);
+    // FPA-09 M1: /start binds the flow to this browser via a nonce cookie;
+    // the callback must present it (a bare state is refused with 403).
+    const oauthCookie = start.headers['set-cookie'] as unknown as string;
+    // FB2-C L2: the nonce cookie is named per state (st_oauth_nonce_<hash>).
+    assert.ok(/st_oauth_nonce_[0-9a-f]+=/.test(oauthCookie ?? ''), 'start sets the per-state oauth nonce cookie');
 
     // Square redirects back with a code.
     sqMerchantId = 'SQMERCH1';
     sqLocations = [{ id: 'SQLOC1', name: 'Bind Bistro', currency: 'CAD' }];
-    const cb = await app.inject({ method: 'GET', url: `/api/oauth/callback?code=TESTCODE&state=${state}` });
+    const cb = await app.inject({ method: 'GET', url: `/api/oauth/callback?code=TESTCODE&state=${state}`, headers: { cookie: oauthCookie } });
     assert.equal(cb.statusCode, 200, cb.payload);
     const cbBody = JSON.parse(cb.payload);
     assert.equal(cbBody.bound_location_id, locationId);
@@ -226,8 +231,9 @@ describe('C3-6-1 + C3-6-5: provisioned restaurant connects Square; temp password
     });
     assert.equal(start.statusCode, 200, start.payload);
     const state = new URL(JSON.parse(start.payload).url as string).searchParams.get('state');
+    const oauthCookie = start.headers['set-cookie'] as unknown as string;
     sqMerchantId = 'SQMERCH1'; // authorizing account is NOT 'SQOTHER'
-    const cb = await app.inject({ method: 'GET', url: `/api/oauth/callback?code=TESTCODE&state=${state}` });
+    const cb = await app.inject({ method: 'GET', url: `/api/oauth/callback?code=TESTCODE&state=${state}`, headers: { cookie: oauthCookie } });
     assert.equal(cb.statusCode, 400, cb.payload);
     assert.match(cb.payload, /different restaurant/);
   });
@@ -357,6 +363,12 @@ describe('C3-6-2: forced free abandons open checks', () => {
 
 describe('C3-6-7: founder manual-token validates first, honest errors', () => {
   it('rejected token -> no merchant row, rejection message; unreachable -> reachability message', async () => {
+    // FPA-14 M1: non-Square onboarding is allow-list gated (default
+    // square-only); this suite exercises the Clover validation behaviour,
+    // so enable clover for the duration of the test.
+    const prevPosEnabled = process.env.POS_ENABLED_TYPES;
+    process.env.POS_ENABLED_TYPES = 'square,clover';
+    try {
     cloverMode = 'reject';
     const bad = await app.inject({
       method: 'POST', url: '/api/oauth/manual-token', headers: STAFF,
@@ -382,6 +394,10 @@ describe('C3-6-7: founder manual-token validates first, honest errors', () => {
     });
     assert.equal(good.statusCode, 200, good.payload);
     assert.ok(JSON.parse(good.payload).location_id);
+    } finally {
+      if (prevPosEnabled === undefined) delete process.env.POS_ENABLED_TYPES;
+      else process.env.POS_ENABLED_TYPES = prevPosEnabled;
+    }
   });
 });
 

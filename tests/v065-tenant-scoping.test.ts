@@ -282,6 +282,11 @@ describe('v0.6.5 tenant scoping + credential safety', () => {
   });
 
   it('E-1: manual-token binds only to the caller\'s own merchant, owner-only, replace-gated, validated', async () => {
+    // FPA-14 M1: non-Square onboarding is allow-list gated (default
+    // square-only); enable clover so the E-1 binding rules are exercised.
+    const prevPosEnabled = process.env.POS_ENABLED_TYPES;
+    process.env.POS_ENABLED_TYPES = 'square,clover';
+    try {
     const url = '/api/oauth/manual-token';
     // Staff role at the location: refused (owner only).
     let res = await app.inject({
@@ -322,6 +327,10 @@ describe('v0.6.5 tenant scoping + credential safety', () => {
       payload: { pos_type: 'clover', access_token: 'good-token', replace: true },
     });
     assert.equal(res.statusCode, 200);
+    } finally {
+      if (prevPosEnabled === undefined) delete process.env.POS_ENABLED_TYPES;
+      else process.env.POS_ENABLED_TYPES = prevPosEnabled;
+    }
   });
 
   it('C-11: google_review_url is parsed, not regex-matched', () => {

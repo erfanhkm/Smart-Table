@@ -49,7 +49,12 @@ describe('v0.8.8 F7 portal hardening', () => {
   });
 
   it('F7-2: the Orders fallback never fans out on 429/5xx', () => {
-    assert.ok(src.includes('e.status === 429 || e.status >= 500'), 'fan-out guard on status');
+    // FPA-15 M2 supersedes the F7-2 guard shape: the fan-out now happens
+    // ONLY when the aggregate route is genuinely missing (404); every
+    // other failure — 429/5xx and status-less network/abort errors —
+    // rethrows instead of stampeding the per-table fan-out.
+    assert.ok(src.includes('e.status !== 404'), 'fan-out only on a genuine 404 (FPA-15 M2)');
+    assert.ok(!src.includes('e.status === 429 || e.status >= 500'), 'the old rethrow-only-429/5xx guard is gone');
     assert.ok(src.includes('err.status = res.status'), 'aggregate error carries its status');
     assert.ok(src.includes('pollsPausedUntil'), 'Retry-After pause exists');
   });

@@ -115,7 +115,7 @@ describe('v0.8.11 F8 guest hardening', () => {
     assert.ok(src.includes('rel="noopener noreferrer"'), 'review link hardened');
     assert.ok(src.includes('let receiptEmailSending = false'), 'receipt email double-tap guard');
     assert.ok(src.includes("receiptPrintState === 'failed' || receiptPrintState === 'unavailable'"), 'failed print offers a retry');
-    assert.ok(html.includes('/t/app.js?v=0.10.12'), 'guest script is version-pinned against the CDN cache');
+    assert.ok(html.includes('/t/app.js?v=0.10.13'), 'guest script is version-pinned against the CDN cache');
   });
 
   it('i18n: all five languages keep identical keys and placeholders', () => {
@@ -123,7 +123,7 @@ describe('v0.8.11 F8 guest hardening', () => {
     const block = src.slice(start + 'const I18N = '.length, src.indexOf('};', start) + 1);
     const I18N = eval('(' + block + ')') as Record<string, Record<string, string>>;
     const base = Object.keys(I18N.en).sort();
-    assert.equal(base.length, 138, '138 keys after the FIX-B1 additions (orderAskServer/orderPartSent/orderRestBlocked) + FIX-B1 R2 additions (orderRestUnknown/orderClearBatch)');
+    assert.equal(base.length, 140, '140 keys after the FIX-B1 additions (orderAskServer/orderPartSent/orderRestBlocked) + FIX-B1 R2 additions (orderRestUnknown/orderClearBatch) + FB2 additions (billLabel/payTimedOut)');
     for (const lang of Object.keys(I18N)) {
       assert.deepEqual(Object.keys(I18N[lang]).sort(), base, `${lang} key set matches en`);
       for (const k of base) {

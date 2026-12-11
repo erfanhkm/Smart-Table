@@ -192,7 +192,11 @@ describe('v0.10.3 C3-4 hardening', () => {
     await seedCheck(freeTable, 'ord-free', 'OPEN');
     const capTable = await seedTable('CAP', 'SEATED');
     const capCheck = await seedCheck(capTable, 'ord-cap', 'OPEN');
-    for (let i = 0; i < 10; i++) await seedPayment(capCheck, `fail-${i}`, 'FAILED');
+    // FPA-05 M4: the lockout is now per-payer-IP (10 failures from one IP,
+    // counted in memory at the pay route — covered by the fb2 suite); the
+    // DB FAILED count survives only as a 50-per-check sanity ceiling, so
+    // this seed drives the check to that ceiling.
+    for (let i = 0; i < 50; i++) await seedPayment(capCheck, `fail-${i}`, 'FAILED');
     const sfTable = await seedTable('SF', 'SEATED');
     await seedCheck(sfTable, 'ord-sf', 'OPEN');
     const loyTable = await seedTable('LOY', 'SEATED');
@@ -292,7 +296,7 @@ describe('v0.10.3 C3-4 hardening', () => {
     assert.ok(rows.rowCount > 0, 'the payment settled despite the FREE table');
   });
 
-  it('C3-4-6: ten recent FAILED attempts cap new charges; card-config refuses a closed check', async () => {
+  it('C3-4-6: the per-check FAILED ceiling (50 recent, FPA-05 M4) caps new charges; card-config refuses a closed check', async () => {
     const capped = await post(`/api/checks/ord-cap/pay?table_token=${tok.CAP}`, {
       card_nonce: 'cnon:test', idempotency_key: randomUUID(), mode: 'full',
     });

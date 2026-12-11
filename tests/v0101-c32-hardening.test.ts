@@ -435,19 +435,39 @@ describe('C3-2-6 processAccruedFees classification, currencies, minimum', () => 
     return r.rows;
   }
 
-  it('401 from Square is platform-side: batch held in charging, NO backoff recorded', async () => {
+  it('401 from Square is platform-side: claim released to accrued for a later sweep, NO backoff recorded (FPA-08 M3)', async () => {
     const loc = 'loc-fees-401';
     await withCard(loc);
     await seedAccrued(loc, [{ cents: 6000 }]);
     platMode = 'unauthorized';
     await processAccruedFees();
     const rows = await ledgerOf(loc);
-    assert.equal(rows[0].status, 'charging', 'unknown/platform outcome: the claim is held, not released');
+    // FPA-08 M3 supersedes the C3-2-6 "held in charging" expectation for
+    // platform-side failures: a 401/403/404 means Square definitively did
+    // not charge, so stranding the batch in 'charging' only hid it — the
+    // claim is released back to 'accrued' and a later sweep retries it.
+    // (A genuinely UNKNOWN outcome — network failure — still holds the
+    // claim in 'charging'; see the v0.6.6 suite.)
+    assert.equal(rows[0].status, 'accrued', 'platform outcome: the claim is released for a later sweep, not stranded');
     const acct = await query<{ fee_charge_failures: number; fee_charge_next_attempt_at: string | null }>(
       `SELECT fee_charge_failures, fee_charge_next_attempt_at FROM billing_accounts WHERE location_id = $1`, [loc]);
     assert.equal(acct.rows[0].fee_charge_failures, 0, 'a platform failure must not climb the decline backoff');
-    assert.equal(acct.rows[0].fee_charge_next_attempt_at, null);
+    // FB2 correction (B-L5): the released platform failure parks the
+    // location behind a ~1h cooldown (fee_charge_next_attempt_at) so a
+    // revoked token is not retried on every sweep — this supersedes
+    // the original FPA-08 M3 expectation of a null next-attempt.
+    assert.ok(acct.rows[0].fee_charge_next_attempt_at, 'B-L5: a platform-failure cooldown is set');
+    assert.ok(new Date(acct.rows[0].fee_charge_next_attempt_at as string).getTime() > Date.now(),
+      'the cooldown is in the future');
     platMode = 'ok';
+    // Settle the released batch so later tests in this suite (which run
+    // global sweeps) start from the same nothing-pending invariant the
+    // old hold-in-'charging' behaviour accidentally provided. The B-L5
+    // cooldown is first moved into the past, as a later sweep would
+    // find it.
+    await query(
+      `UPDATE billing_accounts SET fee_charge_next_attempt_at = now() - interval '1 minute' WHERE location_id = $1`, [loc]);
+    await processAccruedFees();
   });
 
   it('mixed currencies are claimed and charged per currency', async () => {
@@ -694,7 +714,10 @@ describe('C3-2-1 payCheck stamps fee_decision (migration 032)', () => {
   });
 
   it('subscription card payment stamps subscription', async () => {
-    await query(`UPDATE billing_accounts SET plan = 'subscription' WHERE location_id = $1`, [LOC]);
+    // Realistic subscriber shape (FPA-08 M1): an ACTIVE subscription with a
+    // paid period — a bare plan flag with no Square subscription behind it
+    // no longer reads as subscription coverage.
+    await query(`UPDATE billing_accounts SET plan = 'subscription', subscription_status = 'ACTIVE', subscription_paid_through = (now() + interval '30 days')::date WHERE location_id = $1`, [LOC]);
     const res = await payCheck({
       checkRef: 'PC-ORD-3', checkId: checkIds['PC-ORD-3'], mode: 'full',
       idempotencyKey: randomUUID(), source: { kind: 'card', nonce: 'cnon:card-nonce-ok' },

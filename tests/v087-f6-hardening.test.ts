@@ -260,6 +260,11 @@ describe('v0.8.7 F6 route hardening', () => {
   });
 
   it('F6-5: manual-token founder branch validates + replace-guards + audits', async () => {
+    // FPA-14 M1: non-Square onboarding is allow-list gated (default
+    // square-only); enable clover so the founder-branch rules are exercised.
+    const prevPosEnabled = process.env.POS_ENABLED_TYPES;
+    process.env.POS_ENABLED_TYPES = 'square,clover';
+    try {
     const base = {
       pos_type: 'clover', external_merchant_ref: 'CLOVERM-F6', location_ref: 'CLOVERLOC1',
       location_name: 'Founder Clover', access_token: 'GOODTOKEN123',
@@ -283,6 +288,10 @@ describe('v0.8.7 F6 route hardening', () => {
     assert.equal(res.statusCode, 200, res.body);
     const audit = await query(`SELECT id FROM audit_log WHERE action = 'pos_credential_stored'`);
     assert.ok(audit.rowCount >= 2);
+    } finally {
+      if (prevPosEnabled === undefined) delete process.env.POS_ENABLED_TYPES;
+      else process.env.POS_ENABLED_TYPES = prevPosEnabled;
+    }
   });
 
   it('F6-9: oauth/start is owner/manager only', async () => {

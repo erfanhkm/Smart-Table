@@ -148,9 +148,11 @@ describe('E-9 unique indexes', () => {
 });
 
 describe('uq_alert_open + raiseServiceAlert', () => {
-  it('second raise is a no-op and a raw duplicate insert is rejected by the index', async () => {
-    assert.equal(await raiseServiceAlert({ locationId: LOC, tableId: TBL, kind: 'low_rating', rating: 2 }), true);
-    assert.equal(await raiseServiceAlert({ locationId: LOC, tableId: TBL, kind: 'low_rating', rating: 1 }), false);
+  it('second raise merges into the open alert (FPA-04 M1) and a raw duplicate insert is rejected by the index', async () => {
+    assert.equal(await raiseServiceAlert({ locationId: LOC, tableId: TBL, kind: 'low_rating', rating: 2 }), 'created');
+    // FPA-04 M1: a second signal no longer drops silently — it merges into
+    // the open alert (still exactly one open row, enforced by the index).
+    assert.equal(await raiseServiceAlert({ locationId: LOC, tableId: TBL, kind: 'low_rating', rating: 1 }), 'merged');
     await assert.rejects(
       query(
         `INSERT INTO service_alerts(id, location_id, table_id, kind, status) VALUES ($1,$2,$3,'low_rating','open')`,

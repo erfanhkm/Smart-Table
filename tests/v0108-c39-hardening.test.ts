@@ -143,7 +143,7 @@ describe('v0.10.8 C3-9 site hygiene (H1/M3/M4/M5/L-e/L-i/L-l/L-m/L-n/L-o)', () =
     assert.ok(!securityTxt.includes('Policy:'), 'security.txt no longer points Policy at the privacy policy');
   });
 
-  it('release version is 0.10.12 (was 0.10.11 at FIX-B1 ship)', () => {
-    assert.equal(pkg.version, '0.10.12', 'package.json at 0.10.12');
+  it('release version is 0.10.13 (was 0.10.11 at FIX-B1 ship)', () => {
+    assert.equal(pkg.version, '0.10.13', 'package.json at 0.10.13');
   });
 });

@@ -235,14 +235,22 @@ describe('v0.8.12 F9 demo-location hardening', () => {
     assert.ok(JSON.parse(allowed.body).qr_token);
   });
 
-  it('F9-3: review-URL changes are refused on demo; other settings still save', async () => {
+  it('F9-3: review-URL and loyalty/QR changes are refused on demo; the same settings save on a real location', async () => {
     const denied = await app.inject({
       method: 'PATCH', url: `/api/locations/${LOC_DEMO}`, headers: STAFF,
       payload: { google_review_url: 'https://g.page/evil-link' },
     });
     assert.equal(denied.statusCode, 403);
-    const other = await app.inject({
+    // FPA-04 M2 closed the remaining unguarded branches of this route:
+    // loyalty and QR-ordering mutations are demo-guarded too, so EVERY
+    // mutation field this route accepts is now refused on a demo location.
+    const loyalty = await app.inject({
       method: 'PATCH', url: `/api/locations/${LOC_DEMO}`, headers: STAFF,
+      payload: { loyalty_enabled: false },
+    });
+    assert.equal(loyalty.statusCode, 403);
+    const other = await app.inject({
+      method: 'PATCH', url: `/api/locations/${LOC_REAL}`, headers: STAFF,
       payload: { loyalty_enabled: false },
     });
     assert.equal(other.statusCode, 200);

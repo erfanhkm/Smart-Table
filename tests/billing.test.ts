@@ -143,7 +143,10 @@ describe('v0.4 billing', () => {
   });
 
   it('subscription plan: no app fee, no ledger row', async () => {
-    await query(`UPDATE billing_accounts SET plan = 'subscription' WHERE location_id = $1`, [LOC]);
+    // Realistic subscriber shape (FPA-08 M1): ACTIVE status + paid period —
+    // a bare plan flag with no Square subscription behind it no longer
+    // reads as subscription coverage.
+    await query(`UPDATE billing_accounts SET plan = 'subscription', subscription_status = 'ACTIVE', subscription_paid_through = (now() + interval '30 days')::date WHERE location_id = $1`, [LOC]);
     calls.length = 0;
     const res = await payCheck({
       checkRef: 'SQORDER2', checkId: checkIds.SQORDER2, mode: 'full',
