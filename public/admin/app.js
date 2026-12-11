@@ -1,4 +1,4 @@
-// Smart Table — Founder Admin (v0.10.12)
+// Smart Table — Founder Admin (v0.10.13)
 (function () {
   const $ = (id) => document.getElementById(id);
   const TOKEN_KEY = 'st_admin_token';
@@ -72,6 +72,7 @@
     // (and any half-filled create form) from the DOM on sign-out.
     $('nr-summary').innerHTML = '';
     $('nr-form').reset();
+    nrProvisionKey = null;
     $('locations-body').innerHTML = '';
     $('payments-body').innerHTML = '';
     $('health-body').innerHTML = '';
@@ -136,6 +137,7 @@
           <td>${esc(l.billing_plan || 'commission')}${l.subscription_status ? ' (' + esc(l.subscription_status) + ')' : ''}</td>
           <td>${money(Number(l.fees_this_month_cents || 0), l.currency)}</td>
           <td>${money(Number(l.fees_accrued_cents || 0), l.currency)}</td>
+          <td><button type="button" class="btn secondary" data-reset-pw="${esc(l.id)}" data-loc-name="${esc(l.name)}">Reset owner password</button></td>
         </tr>`).join('') || '<tr><td colspan="10">No locations yet.</td></tr>';
 
       $('payments-body').innerHTML = pays.payments.map((p) => `
@@ -150,6 +152,9 @@
       $('health-body').innerHTML = `
         <tr><td>Stuck PENDING payments (&gt;10 min)</td><td>${num(health.stuck_pending)}</td></tr>
         <tr><td>FAILED payments (24h)</td><td>${num(health.failed_24h)}</td></tr>
+        <tr><td>Orphaned Square subscriptions</td><td>${num((health.orphaned_subscriptions || []).length)}</td></tr>
+        ${(health.orphaned_subscriptions || []).map((o) => `
+        <tr><td>Orphaned subscription — cancel it in Square</td><td>${esc(o.orphaned_subscription_id || '')} (location ${esc(o.location_id || '')}, since ${esc(o.failed_at || '')})</td></tr>`).join('')}
         <tr><td>Server uptime</td><td>${Math.round(num(health.uptime) / 60)} min</td></tr>`;
 
       $('load-error').classList.add('hidden');
@@ -165,17 +170,99 @@
     }
   }
 
+  // FPA-17 M1: "Reset owner password" per location row — the recovery
+  // path when a temp password is lost. The fresh password is displayed
+  // ONCE in the same one-time summary card the create flow uses.
+  $('locations-body').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-reset-pw]');
+    if (!btn) return;
+    // FB2 correction (B-M4): a mis-click must not silently overwrite a
+    // real owner's password — confirm first, naming the restaurant and
+    // the consequence (old password dies, sessions are revoked).
+    if (!confirm(`Reset the owner password for ${btn.dataset.locName || 'this restaurant'}?\n\nThe current password stops working immediately, the owner is signed out everywhere, and a new temporary password is issued.`)) return;
+    btn.disabled = true;
+    try {
+      const r = await apiPost('/api/admin/locations/' + encodeURIComponent(btn.dataset.resetPw) + '/reset-owner-password', {});
+      $('nr-summary').innerHTML = `
+        <div class="summary-card">
+          <div class="kv"><span class="k">Restaurant</span>${esc(btn.dataset.locName || '')}</div>
+          <div class="kv"><span class="k">Portal</span>https://portal.smarttablepay.com/portal</div>
+          <div class="kv"><span class="k">Owner email</span>${esc(r.owner_email)}</div>
+          <div class="kv"><span class="k">Temporary password</span><code id="nr-temp-pw">${esc(r.temp_password)}</code>
+            <button type="button" class="btn secondary" id="nr-copy-btn">Copy</button></div>
+          <p class="warn">This password is shown only once — copy it now and send it to the owner. The previous password no longer works. They can change it later from the portal.</p>
+          <div class="nr-actions"><button type="button" class="btn secondary" id="nr-done-btn">Done</button></div>
+        </div>`;
+      nrShow($('nr-summary'));
+      wireSummaryButtons();
+    } catch (err) {
+      $('load-error').textContent = 'Could not reset the owner password: ' + (err.message || 'Request failed');
+      $('load-error').classList.remove('hidden');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   // ---- New Restaurant provisioning (v0.10.0) ----
-  async function apiPost(path, body) {
-    const res = await fetch(path, {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+  // FPA-17 M1 (= FPA-04 M4): POSTs get a hard 15s timeout (a hung request
+  // used to leave the founder not knowing whether the restaurant was
+  // created) and may carry an Idempotency-Key. A fetch rejection is
+  // flagged `network` — the request may STILL have committed server-side,
+  // which the create flow's failure path must say out loud.
+  async function apiPost(path, body, idempotencyKey) {
+    const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+    if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
+    let res;
+    try {
+      res = await fetch(path, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (e) {
+      const err = new Error(
+        e && (e.name === 'TimeoutError' || e.name === 'AbortError')
+          ? 'Request timed out'
+          : 'Network error — the request may still have completed',
+      );
+      err.network = true;
+      throw err;
+    }
     if (res.status === 401) { signOut(); throw new Error('Session expired'); }
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || 'Request failed');
+    if (!res.ok) {
+      const err = new Error(data.error || 'Request failed');
+      err.status = res.status;
+      err.code = data.code;
+      throw err;
+    }
     return data;
+  }
+
+  // FPA-17 M1: ONE idempotency key per create-form attempt, generated
+  // when the form is opened and REUSED on every retry of that submission,
+  // so a retry after a lost response resolves to the same location on the
+  // server instead of a 409. Cleared on success / cancel / alreadyExisted.
+  let nrProvisionKey = null;
+  function nrKey() {
+    if (!nrProvisionKey) nrProvisionKey = crypto.randomUUID();
+    return nrProvisionKey;
+  }
+
+  // Shared wiring for the one-time summary card (create + reset flows):
+  // the copy button must never claim success it didn't get (C3-8 L15),
+  // and Done wipes the card — the temp password lives nowhere else.
+  function wireSummaryButtons() {
+    const copyBtn = $('nr-copy-btn');
+    if (copyBtn) copyBtn.addEventListener('click', async () => {
+      const pw = $('nr-temp-pw').textContent;
+      let ok = false;
+      if (navigator.clipboard) { try { await navigator.clipboard.writeText(pw); ok = true; } catch { ok = false; } }
+      copyBtn.textContent = ok ? 'Copied' : 'Copy failed — select the password and copy it manually';
+    });
+    const doneBtn = $('nr-done-btn');
+    if (doneBtn) doneBtn.addEventListener('click', () => { $('nr-summary').innerHTML = ''; nrShow(null); });
   }
 
   function nrShow(el) {
@@ -184,8 +271,8 @@
     if (el) el.classList.remove('hidden'); else $('nr-open-btn').classList.remove('hidden');
   }
 
-  $('nr-open-btn').addEventListener('click', () => nrShow($('nr-form')));
-  $('nr-cancel-btn').addEventListener('click', () => { $('nr-error').classList.add('hidden'); nrShow(null); });
+  $('nr-open-btn').addEventListener('click', () => { nrProvisionKey = crypto.randomUUID(); nrShow($('nr-form')); });
+  $('nr-cancel-btn').addEventListener('click', () => { nrProvisionKey = null; $('nr-error').classList.add('hidden'); nrShow(null); });
 
   $('nr-form').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -213,7 +300,28 @@
     const btn = $('nr-create-btn');
     btn.disabled = true;
     try {
-      const r = await apiPost('/api/admin/locations', body);
+      // FPA-17 M1: the attempt's idempotency key rides along — a retry of
+      // THIS submission reuses it, so the server can resolve a lost first
+      // response to the location it already created.
+      const r = await apiPost('/api/admin/locations', body, nrKey());
+      if (r.alreadyExisted) {
+        // The earlier attempt DID create this location; its temp
+        // password was shown (or lost) then and is NOT re-issued here.
+        nrProvisionKey = null;
+        $('nr-summary').innerHTML = `
+          <div class="summary-card">
+            <p class="warn">This location already exists — an earlier attempt created it, and no duplicate was made. No new password was issued.</p>
+            <p class="note">If the original temporary password was lost, use “Reset owner password” on this location's row in the Locations list below.</p>
+            <div class="nr-actions"><button type="button" class="btn secondary" id="nr-done-btn">Done</button></div>
+          </div>`;
+        nrShow($('nr-summary'));
+        wireSummaryButtons();
+        $('nr-form').reset();
+        $('nr-tables').value = '10';
+        load();
+        return;
+      }
+      nrProvisionKey = null;
       // One-time summary: the temporary password exists ONLY in this
       // response — it is never stored or shown again.
       $('nr-summary').innerHTML = `
@@ -230,23 +338,22 @@
           <div class="nr-actions"><button type="button" class="btn secondary" id="nr-done-btn">Done</button></div>
         </div>`;
       nrShow($('nr-summary'));
-      const copyBtn = $('nr-copy-btn');
-      if (copyBtn) copyBtn.addEventListener('click', async () => {
-        // C3-8 (L15): the password is shown exactly once — the button
-        // must not claim "Copied" when the clipboard call failed or the
-        // API is missing (insecure context / older browser).
-        const pw = $('nr-temp-pw').textContent;
-        let ok = false;
-        if (navigator.clipboard) { try { await navigator.clipboard.writeText(pw); ok = true; } catch { ok = false; } }
-        copyBtn.textContent = ok ? 'Copied' : 'Copy failed — select the password and copy it manually';
-      });
-      const doneBtn = $('nr-done-btn');
-      if (doneBtn) doneBtn.addEventListener('click', () => { $('nr-summary').innerHTML = ''; nrShow(null); });
+      wireSummaryButtons();
       $('nr-form').reset();
       $('nr-tables').value = '10';
       load(); // refresh the locations list (and counts) with the new restaurant
     } catch (err) {
-      errBox.textContent = err.message || 'Could not create the restaurant.';
+      // FPA-17 M1: a network/timeout/5xx failure may mean the server
+      // committed and only the RESPONSE was lost — say so, and refresh
+      // the list so the founder can see whether the restaurant exists
+      // before retrying (the retry reuses the same idempotency key).
+      if (err.network || (typeof err.status === 'number' && err.status >= 500)) {
+        errBox.textContent = (err.message || 'Request failed') +
+          ' — the restaurant may have been created — check the Locations list below before retrying.';
+        load();
+      } else {
+        errBox.textContent = err.message || 'Could not create the restaurant.';
+      }
       errBox.classList.remove('hidden');
     } finally {
       btn.disabled = false;
