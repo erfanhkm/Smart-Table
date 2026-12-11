@@ -7,14 +7,15 @@
 // access — the staff token is tenant-wide by design and must never be a
 // skeleton key to billing runs and cross-location data.
 import { FastifyInstance } from 'fastify';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { query, withTx } from '../db.js';
 import { extractBearer } from '../auth.js';
 import { hashPassword, verifyPassword } from '../crypto.js';
 import { config } from '../config.js';
-import { badRequest, conflict, httpError, unauthorized } from '../http.js';
+import { badRequest, conflict, httpError, notFound, unauthorized } from '../http.js';
 import { rateLimit } from '../rate-limit.js';
 import { logAudit } from '../services/audit.js';
+import { assertNotDemoLocation } from '../services/demo-guard.js';
 import {
   isLocationTier,
   processAccruedFees,
@@ -108,6 +109,16 @@ function daysAgo(n: number): string {
   const d = new Date();
   d.setDate(d.getDate() - n);
   return d.toISOString().slice(0, 10);
+}
+
+// FPA-17 M1: readable one-time temp password (no ambiguous characters),
+// shown to the founder exactly once in the response — only its scrypt
+// hash is stored and it is never written to any log. Shared by the
+// provisioning path and the reset-owner-password action.
+function genTempPassword(): string {
+  const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  const pwBytes = randomBytes(16);
+  return Array.from(pwBytes, (x) => ALPHABET[x % ALPHABET.length]).join('');
 }
 
 export async function adminRoutes(app: FastifyInstance) {
@@ -308,12 +319,58 @@ export async function adminRoutes(app: FastifyInstance) {
       throw badRequest('table_count must be a whole number between 1 and 100');
     }
 
-    // Readable one-time password (no ambiguous characters), shown to the
-    // founder exactly once in this response — only its scrypt hash is
-    // stored and it is never written to any log.
-    const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
-    const pwBytes = randomBytes(16);
-    const tempPassword = Array.from(pwBytes, (x) => ALPHABET[x % ALPHABET.length]).join('');
+    // FPA-17 M1 (= FPA-04 M4): idempotency. The admin client sends ONE
+    // Idempotency-Key per form attempt and reuses it on retry. If the
+    // first response was lost after this transaction committed, the
+    // retry resolves here to the EXISTING location (200, alreadyExisted)
+    // instead of the old trap: 409 owner_email_in_use with the one-time
+    // temp password lost forever. No new password is issued on a repeat —
+    // the founder uses reset-owner-password for that.
+    const rawKey = req.headers['idempotency-key'];
+    const idemKey =
+      typeof rawKey === 'string' && rawKey.trim().length > 0 && rawKey.length <= 200 ? rawKey.trim() : null;
+    // FB2 correction (B-L6): the key is bound to a fingerprint of THIS
+    // request's meaningful body. A retry reusing the key with a
+    // DIFFERENT body is not the lost-response retry FPA-17 M1 protects
+    // — it is a client bug or a key collision, and silently resolving
+    // it to the earlier location would hand back a restaurant the
+    // caller did not describe. Such a retry 409s (below). Keys recorded
+    // before migration 043 carry no fingerprint and keep resolving.
+    const requestFingerprint = createHash('sha256')
+      .update(JSON.stringify({ name, owner_email: ownerEmail, tier, plan, table_count: tableCount }))
+      .digest('hex');
+    const existingForKey = async () => {
+      if (!idemKey) return null;
+      const r = await query<any>(
+        `SELECT pk.location_id, pk.request_fingerprint, l.merchant_id, pu.email AS owner_email
+         FROM provisioning_keys pk
+         JOIN locations l ON l.id = pk.location_id
+         LEFT JOIN portal_users pu ON pu.location_id = l.id AND pu.role = 'owner'
+         WHERE pk.key = $1`,
+        [idemKey],
+      );
+      return r.rows[0] ?? null;
+    };
+    const assertKeyMatchesBody = (row: { request_fingerprint?: string | null }) => {
+      if (row.request_fingerprint && row.request_fingerprint !== requestFingerprint) {
+        throw conflict(
+          'this Idempotency-Key was already used with a different restaurant — start over with a new key',
+          'idempotency_key_reused',
+        );
+      }
+    };
+    const prior = await existingForKey();
+    if (prior) {
+      assertKeyMatchesBody(prior);
+      return {
+        location_id: prior.location_id,
+        merchant_id: prior.merchant_id,
+        owner_email: prior.owner_email,
+        alreadyExisted: true,
+      };
+    }
+
+    const tempPassword = genTempPassword();
     const passwordHash = await hashPassword(tempPassword);
 
     const merchantId = randomUUID();
@@ -347,9 +404,19 @@ export async function adminRoutes(app: FastifyInstance) {
           [locationId, plan, defaults.commission_bps, defaults.subscription_price_cents],
         );
         await client.query(
-          `INSERT INTO portal_users(id, email, password_hash, role, location_id, must_change_password) VALUES ($1,$2,$3,'owner',$4,true)`,
+          `INSERT INTO portal_users(id, email, password_hash, role, location_id, must_change_password, temp_password_expires_at)
+           VALUES ($1,$2,$3,'owner',$4,true, now() + interval '72 hours')`,
           [ownerId, ownerEmail, passwordHash, locationId],
         );
+        // FPA-17 M1: record key -> location INSIDE the provisioning
+        // transaction, so a key only ever points at a committed location.
+        // B-L6: the request fingerprint is recorded with it (migration 043).
+        if (idemKey) {
+          await client.query(
+            `INSERT INTO provisioning_keys(key, location_id, request_fingerprint) VALUES ($1,$2,$3)`,
+            [idemKey, locationId, requestFingerprint],
+          );
+        }
         for (let i = 1; i <= tableCount; i++) {
           await client.query(
             `INSERT INTO tables(id, location_id, name, qr_token, state) VALUES ($1,$2,$3,$4,'FREE')`,
@@ -358,6 +425,21 @@ export async function adminRoutes(app: FastifyInstance) {
         }
       });
     } catch (e) {
+      // FPA-17 M1: a concurrent same-key request may have committed while
+      // this one was in flight (its key insert then lost the PK race and
+      // rolled back) — resolve to that location instead of erroring.
+      if (idemKey) {
+        const winner = await existingForKey().catch(() => null);
+        if (winner) {
+          assertKeyMatchesBody(winner);
+          return {
+            location_id: winner.location_id,
+            merchant_id: winner.merchant_id,
+            owner_email: winner.owner_email,
+            alreadyExisted: true,
+          };
+        }
+      }
       // Lost a race on the UNIQUE email (the in-tx check passed, or a
       // concurrent create landed first): same clean 409, nothing partial.
       const msg = e instanceof Error ? e.message : '';
@@ -384,8 +466,68 @@ export async function adminRoutes(app: FastifyInstance) {
       tier,
       plan,
       tables_created: tableCount,
+      alreadyExisted: false,
     };
   });
+
+  // ---- Reset a location's owner temp password (FPA-17 M1) ----
+  // POST /api/admin/locations/:id/reset-owner-password
+  // The recovery half of the provisioning trap: when a temp password is
+  // lost (e.g. the create response never reached the founder), this
+  // issues a FRESH one — new hash, must_change_password set again, and a
+  // fresh 72h expiry (migration 039) — returned exactly once, like the
+  // provisioning response. The old password stops working immediately.
+  app.post(
+    '/api/admin/locations/:id/reset-owner-password',
+    { onRequest: founderOnly },
+    async (req) => {
+      const locationId = (req.params as { id: string }).id;
+      // FB2 correction (B-M4): the reset is refused for the demo
+      // location. Resetting stamps must_change_password + a 72h expiry,
+      // while change-password refuses demo locations (FPA-04 M2) — a
+      // reset would lock the published demo login out entirely, with
+      // no way back through the UI.
+      await assertNotDemoLocation(locationId, 'Owner password resets');
+      const owners = await query<any>(
+        `SELECT id, email FROM portal_users WHERE location_id = $1 AND role = 'owner'`,
+        [locationId],
+      );
+      const owner = owners.rows[0];
+      if (!owner) throw notFound('no owner account for this location');
+      const tempPassword = genTempPassword();
+      const passwordHash = await hashPassword(tempPassword);
+      // FB2 correction (B-M3): a credential reset must also revoke the
+      // owner's live portal sessions. Without this, tokens issued
+      // before the reset (valid up to 7 days) kept working after it —
+      // including on modules that read the identity without blocking
+      // must-change users.
+      // FB2-B round 3 (R2-L3): the password UPDATE and the session
+      // revocation land in ONE transaction. As separate statements, a
+      // failed DELETE answered 500 with the password already changed
+      // and the old sessions still live — the worst of both halves.
+      await withTx(async (client) => {
+        await client.query(
+          `UPDATE portal_users
+           SET password_hash = $1, must_change_password = true,
+               temp_password_expires_at = now() + interval '72 hours'
+           WHERE id = $2`,
+          [passwordHash, owner.id],
+        );
+        await client.query(`DELETE FROM portal_tokens WHERE user_id = $1`, [owner.id]);
+      });
+      await logAudit({
+        actorType: 'founder',
+        actorId: null,
+        role: null,
+        ip: req.ip,
+        action: 'admin_owner_password_reset',
+        locationId,
+        target: owner.email,
+        detail: 'temporary owner password reset by founder',
+      });
+      return { location_id: locationId, owner_email: owner.email, temp_password: tempPassword };
+    },
+  );
 
   // ---- All locations with per-location stats ----
   // v0.10.5 (C3-6-6): the stats used to fan out as 5 queries PER location
@@ -469,14 +611,33 @@ export async function adminRoutes(app: FastifyInstance) {
 
   // ---- System health ----
   app.get('/api/admin/health', { onRequest: founderOnly }, async () => {
-    const [pending, failed] = await Promise.all([
+    const [pending, failed, settings] = await Promise.all([
       query(`SELECT COUNT(*)::int AS n FROM payments WHERE status = 'PENDING' AND created_at < now() - interval '10 minutes'`),
       query(`SELECT COUNT(*)::int AS n FROM payments WHERE status = 'FAILED' AND created_at > now() - interval '24 hours'`),
+      // FB2-B round 3 (R2-L2): orphaned Square subscriptions (a plan
+      // swap's cancel failed; the old subscription may still be
+      // billing) are persisted in billing_settings by billing.ts —
+      // surface them here so the founder sees them without SQL.
+      // FB2-B round 4 (R3-L2): filter in SQL — the unfiltered select
+      // dragged the whole settings table (variation cache included)
+      // into memory on every health call just to pick out the orphans.
+      query<{ key: string; value: string }>(
+        `SELECT key, value FROM billing_settings WHERE key LIKE 'orphaned_subscription:%'`,
+      ),
     ]);
+    const orphaned_subscriptions = settings.rows
+      .map((r) => {
+        try {
+          return JSON.parse(r.value) as Record<string, string>;
+        } catch {
+          return { orphaned_subscription_id: r.key.slice('orphaned_subscription:'.length) };
+        }
+      });
     return {
       stuck_pending: pending.rows[0].n,
       failed_24h: failed.rows[0].n,
       uptime: process.uptime(),
+      orphaned_subscriptions,
     };
   });
 

@@ -10,15 +10,15 @@
 // backend call to the right adapter. Single-POS-per-location is enforced:
 // a merchant with open checks on another POS cannot add a new one.
 import { FastifyInstance } from 'fastify';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { query } from '../db.js';
 import { config } from '../config.js';
 import { encryptSecret } from '../crypto.js';
 import { exchangeOAuthCode, getMerchantProfile, listLocations, squareAuthorizeUrl } from '../square.js';
 import { assertPosType, POS_TYPES, PosType } from '../services/pos/types.js';
 import { storePosCredential } from '../services/pos/context.js';
-import { getAdapter } from '../services/pos/registry.js';
-import { badRequest, conflict, notFound } from '../http.js';
+import { getAdapter, isPosEnabled } from '../services/pos/registry.js';
+import { badRequest, conflict, forbidden, notFound } from '../http.js';
 import { rateLimit } from '../rate-limit.js';
 import { logAudit } from '../services/audit.js';
 import { requirePortalRole, requireStaff, staffOnly } from '../auth.js';
@@ -28,7 +28,48 @@ const manualTokenLimiter = rateLimit({ name: 'manual-token', windowMs: 60 * 60_0
 
 // Short-lived OAuth state tokens (CSRF protection), bound to the staff user
 // who started the flow so the callback can tie the merchant to them.
-const states = new Map<string, { created: number; userId?: string; locationId?: string }>();
+// FPA-09 M1: the state alone is a bearer credential — anyone who obtains a
+// valid state (logs, referrer leakage, a forwarded callback URL) could
+// present it with THEIR Square authorization and bind their merchant to
+// the starter's location (the pending-merchant exception below makes that
+// binding unconditional). Each state therefore also carries a random
+// nonce that /start sets as a browser cookie; the callback requires the
+// SAME browser to present it, so a state is only usable by the browser
+// that started the flow.
+const OAUTH_NONCE_COOKIE = 'st_oauth_nonce';
+const OAUTH_NONCE_MAX_AGE_S = 10 * 60; // matches the state TTL below
+
+/**
+ * FB2-C L2: the nonce cookie is named PER STATE. With a single shared
+ * cookie name, a second /start in the same browser (up to 5 live states
+ * are allowed per user) overwrote the first flow's cookie, so the first
+ * flow's legitimate callback failed the nonce check with a 403. The
+ * suffix is a truncated hash of the state — the callback knows the
+ * state (it arrives as a query param) so it can derive the same name,
+ * and the cookie value stays the secret, not the name.
+ */
+function nonceCookieName(state: string): string {
+  return `${OAUTH_NONCE_COOKIE}_${createHash('sha256').update(state, 'utf8').digest('hex').slice(0, 16)}`;
+}
+const states = new Map<string, { created: number; userId?: string; locationId?: string; nonce: string }>();
+
+/** Read one cookie value out of the raw Cookie header (no cookie plugin). */
+function readCookie(header: string | undefined, name: string): string | null {
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) return part.slice(eq + 1).trim();
+  }
+  return null;
+}
+
+/** Constant-time nonce compare (hash both sides so length never leaks). */
+function nonceMatches(presented: string | null, expected: string): boolean {
+  if (!presented) return false;
+  const d = (s: string): Buffer => createHash('sha256').update(s, 'utf8').digest();
+  return timingSafeEqual(d(presented), d(expected));
+}
 setInterval(() => {
   const now = Date.now();
   for (const [k, v] of states) if (now - v.created > 10 * 60 * 1000) states.delete(k);
@@ -63,7 +104,7 @@ export async function oauthRoutes(app: FastifyInstance) {
   // Starts Square OAuth for the logged-in staff user. Returns the Square
   // authorize URL; the portal navigates there. (A plain redirect cannot carry
   // the bearer header, and a public GET starter could be triggered by anyone.)
-  app.post('/api/oauth/start', staffOnly, async (req) => {
+  app.post('/api/oauth/start', staffOnly, async (req, reply) => {
     // F6-9: connecting (or re-connecting) the restaurant's POS is an
     // owner/manager action, and one user may hold only a few live states —
     // the map used to grow without bound for any logged-in account.
@@ -75,16 +116,41 @@ export async function oauthRoutes(app: FastifyInstance) {
       if (live >= 5) throw conflict('too many connection attempts in progress; finish or wait for one to expire', 'oauth_state_limit');
     }
     const state = randomUUID();
-    states.set(state, { created: Date.now(), userId: u?.id, locationId: u?.location_id });
+    // FPA-09 M1: bind the flow to THIS browser via a nonce cookie (see the
+    // states declaration). HttpOnly so scripts can't exfiltrate it,
+    // SameSite=Lax so it survives Square's top-level redirect back to the
+    // callback, Path-scoped to the oauth routes, and short-lived.
+    const nonce = randomBytes(32).toString('hex');
+    states.set(state, { created: Date.now(), userId: u?.id, locationId: u?.location_id, nonce });
+    reply.header(
+      'Set-Cookie',
+      `${nonceCookieName(state)}=${nonce}; Path=/api/oauth; Max-Age=${OAUTH_NONCE_MAX_AGE_S}; HttpOnly; SameSite=Lax${config.appUrl.startsWith('https://') ? '; Secure' : ''}`,
+    );
     return { url: squareAuthorizeUrl(state) };
   });
 
-  app.get('/api/oauth/callback', async (req) => {
+  app.get('/api/oauth/callback', async (req, reply) => {
     const { code, state } = req.query as { code?: string; state?: string };
     if (!code) throw badRequest('missing authorization code');
     const st = state ? states.get(state) : undefined;
     if (!st) throw badRequest('invalid or expired oauth state');
     states.delete(state!);
+
+    // FPA-09 M1: the presenter must be the browser that started the flow.
+    // The state is already consumed above, so a failed attempt cannot be
+    // replayed with a guessed cookie afterwards; nothing is exchanged or
+    // bound on a mismatch.
+    // FB2-C L2: read THIS state's cookie (per-state name — see
+    // nonceCookieName), so a concurrent second flow cannot clobber it.
+    if (!nonceMatches(readCookie(req.headers.cookie, nonceCookieName(state!)), st.nonce)) {
+      throw forbidden('oauth callback does not match the browser that started the connection');
+    }
+    // FB2-C L2: the state is burned and the flow is completing — clear
+    // the nonce cookie so no copy of it lingers in the browser.
+    reply.header(
+      'Set-Cookie',
+      `${nonceCookieName(state!)}=; Path=/api/oauth; Max-Age=0; HttpOnly; SameSite=Lax${config.appUrl.startsWith('https://') ? '; Secure' : ''}`,
+    );
 
     const tok = await exchangeOAuthCode(code);
     const accessToken: string = tok.access_token;
@@ -245,6 +311,12 @@ export async function oauthRoutes(app: FastifyInstance) {
       const b = (req.body ?? {}) as Record<string, unknown>;
       const posType = assertPosType(b.pos_type);
       if (posType === 'square') throw badRequest('square uses OAuth; use /api/oauth/start');
+      // FPA-14 M1: only POS types enabled for onboarding (POS_ENABLED_TYPES,
+      // default Square-only) may be connected — a disabled type's adapter
+      // may be unimplemented or unable to take guest card payments, so a
+      // stored credential for one is a dead connection. Square stays
+      // always available (handled above / via OAuth).
+      if (!isPosEnabled(posType)) throw badRequest(`pos type ${posType} is not enabled for onboarding`);
       const accessToken = b.access_token;
       if (typeof accessToken !== 'string' || accessToken.length < 8 || accessToken.length > 4096) {
         throw badRequest('access_token is required');
@@ -412,7 +484,11 @@ export async function oauthRoutes(app: FastifyInstance) {
   );
 
   // POS types the portal can offer for manual onboarding.
+  // FPA-14 M1: offer only types enabled for onboarding (isPosEnabled /
+  // POS_ENABLED_TYPES) — offering a type whose adapter cannot actually
+  // serve the location (e.g. no chargeCard) sets the merchant up for a
+  // broken connection.
   app.get('/api/oauth/pos-types', staffOnly, async () => ({
-    pos_types: POS_TYPES.filter((p) => p !== 'square'),
+    pos_types: POS_TYPES.filter((p) => p !== 'square' && isPosEnabled(p)),
   }));
 }

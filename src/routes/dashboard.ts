@@ -4,7 +4,7 @@
 import { FastifyInstance } from 'fastify';
 import ExcelJS from 'exceljs';
 import { query } from '../db.js';
-import { getOpenWaiterCalls, getTables } from '../services/floor.js';
+import { WAITER_CALL_MAX_AGE_MS, getOpenWaiterCalls, getTables, timeMs } from '../services/floor.js';
 import { badRequest } from '../http.js';
 import { scopedLocationId, staffOnly } from '../auth.js';
 
@@ -12,7 +12,8 @@ interface Ev {
   table_id: string | null;
   check_id: string | null;
   type: string;
-  created_at: string;
+  // timestamptz arrives as a Date from pg and as a string from pg-mem.
+  created_at: string | Date;
 }
 
 function avgSeconds(pairs: Array<[string, string]>): number | null {
@@ -21,41 +22,167 @@ function avgSeconds(pairs: Array<[string, string]>): number | null {
   return Math.round(total / pairs.length);
 }
 
+// ---- FPA-03 M1: location-timezone day bucketing + labelled export times ----
+
+const DEFAULT_TZ = 'America/Vancouver';
+
+/** YYYY-MM-DD of `value` in `timeZone` (never the server's UTC date). */
+export function dayInTz(value: string | Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(value instanceof Date ? value : new Date(value));
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
+  return `${get('year')}-${get('month')}-${get('day')}`;
+}
+
+/** Human datetime in `timeZone`; callers append the zone name so an export
+ *  cell is never an ambiguous unlabelled server time (FPA-03 M1). */
+export function formatInTz(value: string | Date, timeZone: string): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    // FB2 correction (B-L3): hourCycle 'h23', not hour12:false — the
+    // latter can render midnight as "24:xx" in some ICU builds.
+    hourCycle: 'h23',
+  }).format(value instanceof Date ? value : new Date(value));
+}
+
+function validTz(tz: string | null | undefined): string {
+  if (tz) {
+    try {
+      new Intl.DateTimeFormat('en-CA', { timeZone: tz });
+      return tz;
+    } catch { /* fall through to the default */ }
+  }
+  return DEFAULT_TZ;
+}
+
+async function getLocationTz(locationId: string): Promise<string> {
+  const r = await query<{ timezone: string | null }>(`SELECT timezone FROM locations WHERE id = $1`, [locationId]);
+  return validTz(r.rows[0]?.timezone);
+}
+
+// ---- FPA-03 M4: one shared payments fetch per window + 30s cache -----------
+
+interface WindowPayment {
+  table_id: string;
+  check_id: string;
+  amount_cents: number;
+  tip_cents: number;
+  created_at: string | Date;
+}
+interface WindowRefund {
+  table_id: string | null;
+  amount_cents: number;
+  created_at: string | Date;
+}
+interface WindowData {
+  since: string;
+  payments: WindowPayment[];
+  refunds: WindowRefund[];
+  tables: Array<{ id: string; name: string }>;
+}
+
+/** Fetch the window's payments, refunds and tables ONCE, in parallel. The
+ *  old code re-queried all payments separately for the daily and per-table
+ *  breakdowns (and again on export), aggregating sequentially (FPA-03 M4). */
+async function fetchWindow(locationId: string, sinceIso: string): Promise<WindowData> {
+  const [pays, refs, tables] = await Promise.all([
+    query<WindowPayment>(
+      `SELECT c.table_id, p.check_id, p.amount_cents, p.tip_cents, p.created_at
+       FROM payments p
+       JOIN checks c ON c.id = p.check_id
+       JOIN tables t ON t.id = c.table_id
+       WHERE t.location_id = $1 AND p.status IN ('AUTHORIZED', 'COMPLETED') AND p.created_at >= $2`,
+      [locationId, sinceIso],
+    ),
+    // LEFT JOIN: the daily breakdown counts every completed refund of the
+    // location (its historical rule); the per-table breakdown uses the
+    // check's table where one resolves.
+    query<WindowRefund>(
+      `SELECT c.table_id, r.amount_cents, r.created_at
+       FROM refunds r
+       LEFT JOIN checks c ON c.id = r.check_id
+       WHERE r.location_id = $1 AND r.status = 'COMPLETED' AND r.created_at >= $2`,
+      [locationId, sinceIso],
+    ),
+    query<{ id: string; name: string }>(
+      `SELECT id, name FROM tables WHERE location_id = $1 ORDER BY name`,
+      [locationId],
+    ),
+  ]);
+  return { since: sinceIso, payments: pays.rows, refunds: refs.rows, tables: tables.rows };
+}
+
+// Short per-location in-memory cache (30s TTL, keyed by location+window),
+// following the open-checks detail cache pattern in src/routes/staff.ts.
+// The window is anchored at first fetch, so a burst of Reports loads and an
+// export click share one computation instead of re-scanning payments.
+const WINDOW_CACHE_TTL_MS = 30_000;
+// FB2 correction (B-M5): the cache is also BOUNDED. Entries used to be
+// removed only on failure or same-key overwrite — a key (location ×
+// days 1–90) that was never requested again kept its full window of
+// payment/refund rows in memory forever, and any authenticated user
+// could grow the map by varying `days`. Expired entries are now swept
+// on every write, and the map is hard-capped (oldest evicted first).
+const WINDOW_CACHE_MAX_ENTRIES = 64;
+const windowCache = new Map<string, { at: number; data: Promise<WindowData> }>();
+
+function pruneWindowCache(now: number): void {
+  for (const [k, v] of windowCache) {
+    if (now - v.at >= WINDOW_CACHE_TTL_MS) windowCache.delete(k);
+  }
+  while (windowCache.size > WINDOW_CACHE_MAX_ENTRIES) {
+    const oldest = windowCache.keys().next().value as string | undefined;
+    if (oldest === undefined) break;
+    windowCache.delete(oldest);
+  }
+}
+
+function getWindow(locationId: string, windowDays: number): Promise<WindowData> {
+  const key = `${locationId}|${windowDays}`;
+  const hit = windowCache.get(key);
+  if (hit && Date.now() - hit.at < WINDOW_CACHE_TTL_MS) return hit.data;
+  const since = new Date(Date.now() - windowDays * 86400000).toISOString();
+  const data = fetchWindow(locationId, since);
+  windowCache.set(key, { at: Date.now(), data });
+  pruneWindowCache(Date.now());
+  // A failed fetch must not poison the cache for the whole TTL.
+  data.catch(() => {
+    if (windowCache.get(key)?.data === data) windowCache.delete(key);
+  });
+  return data;
+}
+
 export interface DailyRow {
-  date: string; // YYYY-MM-DD (UTC)
+  date: string; // YYYY-MM-DD in the LOCATION's timezone (FPA-03 M1)
   checks: number;
   revenue_cents: number; // payments that day minus refunds that day
   avg_tip_cents: number; // average tip per settled check that day
 }
 
-/** Real per-day breakdown from the payments + refunds tables (aggregated
- *  in JS for pg-mem/Postgres portability, like the rest of this file). */
-async function dailyBreakdown(locationId: string, sinceIso: string): Promise<DailyRow[]> {
-  const pays = await query<{ check_id: string; amount_cents: number; tip_cents: number; created_at: string }>(
-    `SELECT p.check_id, p.amount_cents, p.tip_cents, p.created_at
-     FROM payments p
-     JOIN checks c ON c.id = p.check_id
-     JOIN tables t ON t.id = c.table_id
-     WHERE t.location_id = $1 AND p.status IN ('AUTHORIZED', 'COMPLETED') AND p.created_at >= $2`,
-    [locationId, sinceIso],
-  );
-  const refs = await query<{ amount_cents: number; created_at: string }>(
-    `SELECT amount_cents, created_at FROM refunds
-     WHERE location_id = $1 AND status = 'COMPLETED' AND created_at >= $2`,
-    [locationId, sinceIso],
-  );
+/** Real per-day breakdown from the shared window data (FPA-03 M4),
+ *  bucketed by the location's local date (FPA-03 M1). */
+function dailyBreakdown(data: WindowData, timeZone: string): DailyRow[] {
   const byDay = new Map<string, { checks: Set<string>; revenue: number; tips: number }>();
-  const dayOf = (iso: string) => new Date(iso).toISOString().slice(0, 10);
-  for (const p of pays.rows) {
-    const d = dayOf(p.created_at);
+  for (const p of data.payments) {
+    const d = dayInTz(p.created_at, timeZone);
     if (!byDay.has(d)) byDay.set(d, { checks: new Set(), revenue: 0, tips: 0 });
     const row = byDay.get(d)!;
     row.checks.add(p.check_id);
     row.revenue += p.amount_cents + p.tip_cents;
     row.tips += p.tip_cents;
   }
-  for (const r of refs.rows) {
-    const d = dayOf(r.created_at);
+  for (const r of data.refunds) {
+    const d = dayInTz(r.created_at, timeZone);
     if (!byDay.has(d)) byDay.set(d, { checks: new Set(), revenue: 0, tips: 0 });
     byDay.get(d)!.revenue -= r.amount_cents;
   }
@@ -81,43 +208,26 @@ export interface TableRow {
 
 /** Idea 5 — per-table revenue analytics: which tables actually make money.
  *  Same convention as dailyBreakdown (settled payments minus completed
- *  refunds, aggregated in JS). Every table of the location is returned —
- *  zero-revenue tables included, so the floor heatmap is complete. */
-async function tableBreakdown(locationId: string, sinceIso: string): Promise<TableRow[]> {
-  const tables = await query<{ id: string; name: string }>(
-    `SELECT id, name FROM tables WHERE location_id = $1 ORDER BY name`,
-    [locationId],
-  );
-  const pays = await query<{ table_id: string; check_id: string; amount_cents: number; tip_cents: number }>(
-    `SELECT c.table_id, p.check_id, p.amount_cents, p.tip_cents
-     FROM payments p
-     JOIN checks c ON c.id = p.check_id
-     JOIN tables t ON t.id = c.table_id
-     WHERE t.location_id = $1 AND p.status IN ('AUTHORIZED', 'COMPLETED') AND p.created_at >= $2`,
-    [locationId, sinceIso],
-  );
-  const refs = await query<{ table_id: string; amount_cents: number }>(
-    `SELECT c.table_id, r.amount_cents
-     FROM refunds r
-     JOIN checks c ON c.id = r.check_id
-     WHERE r.location_id = $1 AND r.status = 'COMPLETED' AND r.created_at >= $2`,
-    [locationId, sinceIso],
-  );
+ *  refunds, aggregated in JS from the shared window data, FPA-03 M4).
+ *  Every table of the location is returned — zero-revenue tables included,
+ *  so the floor heatmap is complete. */
+function tableBreakdown(data: WindowData): TableRow[] {
   const agg = new Map<string, { checks: Set<string>; revenue: number; tips: number }>();
-  for (const t of tables.rows) agg.set(t.id, { checks: new Set(), revenue: 0, tips: 0 });
-  for (const p of pays.rows) {
+  for (const t of data.tables) agg.set(t.id, { checks: new Set(), revenue: 0, tips: 0 });
+  for (const p of data.payments) {
     const a = agg.get(p.table_id);
     if (!a) continue;
     a.checks.add(p.check_id);
     a.revenue += p.amount_cents + p.tip_cents;
     a.tips += p.tip_cents;
   }
-  for (const r of refs.rows) {
+  for (const r of data.refunds) {
+    if (!r.table_id) continue;
     const a = agg.get(r.table_id);
     if (a) a.revenue -= r.amount_cents;
   }
   const totalRevenue = [...agg.values()].reduce((s, a) => s + Math.max(0, a.revenue), 0);
-  return tables.rows
+  return data.tables
     .map((t) => {
       const a = agg.get(t.id)!;
       return {
@@ -153,30 +263,55 @@ async function eventStats(locationId: string, sinceIso: string): Promise<EventSt
   const evs = r.rows;
   const firstPay = new Map<string, string>(); // check_id -> at
   const paid = new Map<string, string>();
-  const calls: Array<{ table: string; at: string }> = [];
-  const acks = new Map<string, string[]>(); // table_id -> [at]
+  const callsByTable = new Map<string, Array<{ at: string; ms: number }>>();
+  const acksByTable = new Map<string, number[]>(); // table_id -> ack times (ms)
   for (const e of evs) {
-    if (e.type === 'first_payment' && e.check_id && !firstPay.has(e.check_id)) firstPay.set(e.check_id, e.created_at);
-    if (e.type === 'paid' && e.check_id && !paid.has(e.check_id)) paid.set(e.check_id, e.created_at);
-    if (e.type === 'call_waiter' && e.table_id) calls.push({ table: e.table_id, at: e.created_at });
+    const at = e.created_at instanceof Date ? e.created_at.toISOString() : e.created_at;
+    if (e.type === 'first_payment' && e.check_id && !firstPay.has(e.check_id)) firstPay.set(e.check_id, at);
+    if (e.type === 'paid' && e.check_id && !paid.has(e.check_id)) paid.set(e.check_id, at);
+    if (e.type === 'call_waiter' && e.table_id) {
+      const list = callsByTable.get(e.table_id) ?? [];
+      list.push({ at, ms: timeMs(e.created_at) });
+      callsByTable.set(e.table_id, list);
+    }
     if (e.type === 'waiter_ack' && e.table_id) {
-      if (!acks.has(e.table_id)) acks.set(e.table_id, []);
-      acks.get(e.table_id)!.push(e.created_at);
+      const list = acksByTable.get(e.table_id) ?? [];
+      list.push(timeMs(e.created_at));
+      acksByTable.set(e.table_id, list);
     }
   }
   const settlementPairs: Array<[string, string]> = [];
   for (const [cid, at] of firstPay) if (paid.has(cid)) settlementPairs.push([at, paid.get(cid)!]);
+  // FPA-03 M2: waiter-response pairing. Acks are sorted with a NUMERIC
+  // comparator on epoch ms — timestamptz arrives as Date objects, whose
+  // default sort compares toString() text ("Fri…", "Mon…") and scrambles
+  // chronology. Pairing is BOUNDED: an ack pairs with a call only if it is
+  // after the call, before the SAME table's next call, and within
+  // WAITER_CALL_MAX_AGE_MS (4h — past that the call is expired, FPA-06 M3);
+  // each ack is consumed at most once (monotonic per-table pointer).
   const responsePairs: Array<[string, string]> = [];
-  for (const c of calls) {
-    const later = (acks.get(c.table) ?? []).filter((a) => a > c.at).sort()[0];
-    if (later) responsePairs.push([c.at, later]);
+  let totalCalls = 0;
+  for (const [table, calls] of callsByTable) {
+    calls.sort((a, b) => a.ms - b.ms);
+    const acks = (acksByTable.get(table) ?? []).sort((a, b) => a - b);
+    totalCalls += calls.length;
+    let ai = 0;
+    for (let i = 0; i < calls.length; i++) {
+      const call = calls[i];
+      const nextCallMs = i + 1 < calls.length ? calls[i + 1].ms : Number.POSITIVE_INFINITY;
+      while (ai < acks.length && acks[ai] <= call.ms) ai++;
+      if (ai < acks.length && acks[ai] < nextCallMs && acks[ai] - call.ms <= WAITER_CALL_MAX_AGE_MS) {
+        responsePairs.push([call.at, new Date(acks[ai]).toISOString()]);
+        ai++;
+      }
+    }
   }
   return {
     avg_settlement_secs: avgSeconds(settlementPairs),
     settled_checks: settlementPairs.length,
     avg_waiter_response_secs: avgSeconds(responsePairs),
     answered_calls: responsePairs.length,
-    open_calls: calls.length - responsePairs.length,
+    open_calls: totalCalls - responsePairs.length,
   };
 }
 
@@ -194,17 +329,24 @@ export async function dashboardRoutes(app: FastifyInstance) {
     const { location_id, days } = req.query as { location_id?: string; days?: string };
     const scopedId = scopedLocationId(req, location_id);
     const windowDays = Math.min(Math.max(parseInt(days ?? '7', 10) || 7, 1), 90);
-    const since = new Date(Date.now() - windowDays * 86400000).toISOString();
+    // FPA-03 M4: one shared window fetch (30s-cached) feeds both breakdowns;
+    // the independent reads (location, event stats) run in parallel instead
+    // of the old sequential chain of per-breakdown payment re-queries.
+    const win = await getWindow(scopedId, windowDays);
     // F7-L1: the portal's Reports page formats money with this currency —
     // it used to hard-code CAD, mislabeling every amount for a USD
-    // location.
-    const loc = await query<{ currency: string }>(`SELECT currency FROM locations WHERE id = $1`, [scopedId]);
+    // location. FPA-03 M1: the same row now also carries the timezone.
+    const [loc, stats] = await Promise.all([
+      query<{ currency: string; timezone: string | null }>(`SELECT currency, timezone FROM locations WHERE id = $1`, [scopedId]),
+      eventStats(scopedId, win.since),
+    ]);
+    const tz = validTz(loc.rows[0]?.timezone);
     return {
       window_days: windowDays,
       currency: loc.rows[0]?.currency ?? 'CAD',
-      ...(await eventStats(scopedId, since)),
-      daily: await dailyBreakdown(scopedId, since),
-      tables: await tableBreakdown(scopedId, since),
+      ...stats,
+      daily: dailyBreakdown(win, tz),
+      tables: tableBreakdown(win),
     };
   });
 
@@ -222,16 +364,22 @@ export async function dashboardRoutes(app: FastifyInstance) {
     }
     if (!locId) throw badRequest('location_id is required');
     const windowDays = Math.min(Math.max(parseInt(days ?? '7', 10) || 7, 1), 90);
-    const since = new Date(Date.now() - windowDays * 86400000).toISOString();
 
-    const loc = await query<{ name: string }>(`SELECT name FROM locations WHERE id = $1`, [locId]);
-    const stats = await eventStats(locId, since);
-    const daily = await dailyBreakdown(locId, since);
-    const tables = await tableBreakdown(locId, since);
-    const fb = await query<{ rating: number; comment: string | null; created_at: string }>(
-      `SELECT rating, comment, created_at FROM feedback WHERE location_id = $1 AND created_at >= $2 ORDER BY created_at DESC LIMIT 500`,
-      [locId, since],
-    );
+    // FPA-03 M4: the export shares the metrics window fetch + cache instead
+    // of re-querying all payments twice more; independent reads in parallel.
+    const winP = getWindow(locId, windowDays);
+    const locP = query<{ name: string; timezone: string | null }>(`SELECT name, timezone FROM locations WHERE id = $1`, [locId]);
+    const [win, loc] = await Promise.all([winP, locP]);
+    const tz = validTz(loc.rows[0]?.timezone);
+    const [stats, fb] = await Promise.all([
+      eventStats(locId, win.since),
+      query<{ rating: number; comment: string | null; created_at: string }>(
+        `SELECT rating, comment, created_at FROM feedback WHERE location_id = $1 AND created_at >= $2 ORDER BY created_at DESC LIMIT 500`,
+        [locId, win.since],
+      ),
+    ]);
+    const daily = dailyBreakdown(win, tz);
+    const tables = tableBreakdown(win);
     const totalRevenue = daily.reduce((s, d) => s + d.revenue_cents, 0);
     const totalChecks = daily.reduce((s, d) => s + d.checks, 0);
     const totalTips = tables.reduce((s, t) => s + t.tips_cents, 0);
@@ -248,7 +396,9 @@ export async function dashboardRoutes(app: FastifyInstance) {
     const srows: Array<[string, string | number, boolean]> = [
       ['Location', loc.rows[0]?.name ?? locId, false],
       ['Range', windowDays === 1 ? 'Last 24 hours' : `Last ${windowDays} days`, false],
-      ['Generated', new Date().toLocaleString('en-CA'), false],
+      // FPA-03 M1: rendered in the location's timezone AND labelled with
+      // the zone name — never an ambiguous unlabelled server time.
+      ['Generated', `${formatInTz(new Date(), tz)} (${tz})`, false],
       ['Total revenue', totalRevenue / 100, true],
       ['Settled checks', totalChecks, false],
       ['Total tips', totalTips / 100, true],
@@ -283,10 +433,12 @@ export async function dashboardRoutes(app: FastifyInstance) {
     }
 
     const fbWs = wb.addWorksheet('Feedback');
-    fbWs.columns = [{ width: 22 }, { width: 10 }, { width: 80 }];
-    fbWs.addRow(['Date', 'Rating', 'Comment']).font = { bold: true };
+    fbWs.columns = [{ width: 30 }, { width: 10 }, { width: 80 }];
+    // FPA-03 M1: the Date column is labelled with the location's timezone
+    // and every cell is rendered in that zone.
+    fbWs.addRow([`Date (${tz})`, 'Rating', 'Comment']).font = { bold: true };
     for (const f of fb.rows) {
-      fbWs.addRow([new Date(f.created_at).toLocaleString('en-CA'), f.rating, f.comment ?? '']);
+      fbWs.addRow([formatInTz(f.created_at, tz), f.rating, f.comment ?? '']);
     }
 
     const buf = await wb.xlsx.writeBuffer();

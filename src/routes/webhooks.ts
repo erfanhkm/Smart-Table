@@ -63,7 +63,59 @@ export function paymentStatusRank(s: string): number {
   }
 }
 
-/** Apply one normalized check.closed event to our tables. */
+/**
+ * All OPEN check rows matching a (pos_type, external_check_ref) pair.
+ * FPA-09 M2: a per-location POS ref is only unique PER MERCHANT — two
+ * tenants on the same POS can hold the same ref at once, so a ref alone
+ * never identifies a check across tenants.
+ */
+async function findOpenChecks(
+  posType: PosType,
+  checkRef: string,
+): Promise<Array<{ id: string; table_id: string | null }>> {
+  const c = await query<{ id: string; table_id: string | null }>(
+    `SELECT id, table_id FROM checks WHERE pos_type = $1 AND external_check_ref = $2 AND state = 'OPEN'`,
+    [posType, checkRef],
+  );
+  return c.rows;
+}
+
+/**
+ * Close exactly one check row, by id.
+ * F3-5: transition guard — only the OPEN->COMPLETED edge acts. A late
+ * or repeated event for an already-completed check must not re-flip
+ * its (possibly re-seated) table or insert duplicate 'paid' events.
+ */
+async function closeCheckById(checkId: string): Promise<void> {
+  const c = await query(
+    `UPDATE checks SET state='COMPLETED' WHERE id=$1 AND state='OPEN' RETURNING id, table_id`,
+    [checkId],
+  );
+  if (c.rowCount > 0 && c.rows[0].table_id) {
+    await flipTablePaid(c.rows[0].table_id, c.rows[0].id);
+  }
+}
+
+/**
+ * Close the check a (pos_type, external_check_ref) pair refers to — but
+ * ONLY when the pair identifies exactly one OPEN check. FPA-09 M2: when
+ * several tenants hold OPEN checks under the same ref, closing "the"
+ * check would complete (and flip the table of) whichever row the UPDATE
+ * happened to hit, so refuse to close any of them and log the ambiguity
+ * for staff to resolve instead.
+ */
+async function applyCheckClosed(posType: PosType, checkRef: string): Promise<void> {
+  const open = await findOpenChecks(posType, checkRef);
+  if (open.length === 0) return;
+  if (open.length > 1) {
+    console.error(
+      `[webhooks] FPA-09 M2: ambiguous ${posType} check ref ${checkRef}: ${open.length} OPEN checks across tenants match; refusing to close any`,
+    );
+    return;
+  }
+  await closeCheckById(open[0].id);
+}
+
 /**
  * D-5: a generic "check updated" webhook event is NOT proof of payment
  * (Clover's payload carries CRUD verbs, not order state). Re-fetch the
@@ -80,21 +132,39 @@ async function applyCheckUpdated(posType: PosType, checkRef: string): Promise<vo
   // F3-4: CLOSED alone is not proof of payment — adapters map any
   // non-open state to CLOSED (voided, refunded, in-progress...). Close
   // only when the POS also shows the bill fully settled.
-  if (detail.state === 'CLOSED' && detail.remainingCents === 0) {
+  // FB2-C L6: <= 0, not === 0 — an overpaid check (remaining negative)
+  // is settled too and must not be stranded open.
+  if (detail.state === 'CLOSED' && detail.remainingCents <= 0) {
     await applyCheckClosed(posType, checkRef);
   }
 }
 
-async function applyCheckClosed(posType: PosType, checkRef: string): Promise<void> {
-  // F3-5: transition guard — only the OPEN->COMPLETED edge acts. A late
-  // or repeated event for an already-completed check must not re-flip
-  // its (possibly re-seated) table or insert duplicate 'paid' events.
-  const c = await query(
-    `UPDATE checks SET state='COMPLETED' WHERE pos_type=$1 AND external_check_ref=$2 AND state <> 'COMPLETED' RETURNING id, table_id`,
-    [posType, checkRef],
-  );
-  if (c.rowCount > 0 && c.rows[0].table_id) {
-    await flipTablePaid(c.rows[0].table_id, c.rows[0].id);
+/**
+ * Apply one normalized check.closed event to our tables.
+ * FPA-09 M2: a check.closed payload is a CLAIM, not proof — it gets the
+ * same settlement re-verification as check.updated (applyCheckUpdated):
+ * re-fetch the check detail through the adapter and close ONLY when the
+ * POS shows the bill fully settled (remainingCents <= 0 — FB2-C L6:
+ * an overpaid check is settled too). The close itself is tenant-scoped
+ * via applyCheckClosed (exactly one OPEN row may match the ref, and
+ * that row is closed by its id). Note applyCheckClosed is NOT dead
+ * code (FB2-C L6 raised the question): applyCheckUpdated above calls
+ * it after its own CLOSED + settled re-verification.
+ */
+async function applyVerifiedCheckClosed(posType: PosType, checkRef: string): Promise<void> {
+  const open = await findOpenChecks(posType, checkRef);
+  if (open.length === 0) return;
+  if (open.length > 1) {
+    // No single check to re-verify against — same refusal as the close.
+    console.error(
+      `[webhooks] FPA-09 M2: ambiguous ${posType} check ref ${checkRef}: ${open.length} OPEN checks across tenants match; refusing to close any`,
+    );
+    return;
+  }
+  const ctx = await getCheckPos(open[0].id);
+  const detail = await ctx.adapter.getCheckDetail(ctx.checkRef, ctx.token);
+  if (detail.remainingCents <= 0) {
+    await closeCheckById(open[0].id);
   }
 }
 
@@ -295,7 +365,9 @@ export async function webhookRoutes(app: FastifyInstance) {
       if (ins.rows.length === 0) continue; // deduped
       if (e.type === 'check.closed' && e.checkId) {
         try {
-          await applyCheckClosed(posType, e.checkId);
+          // FPA-09 M2: never close on the payload alone — re-verify
+          // settlement with the POS first (applyVerifiedCheckClosed).
+          await applyVerifiedCheckClosed(posType, e.checkId);
         } catch (err) {
           // Same rule as the Square handler: a failed apply must not stay
           // deduped — remove the row so the provider's retry reprocesses it.

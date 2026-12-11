@@ -24,6 +24,7 @@ import { createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { query, withTx } from '../db.js';
 import { badRequest, conflict, httpError, notFound } from '../http.js';
 import { getLocationTier } from '../services/billing.js';
+import { WAITER_CALL_MAX_AGE_MS } from '../services/floor.js';
 import { assertPortalLocation, extractBearer, requirePortalRole, scopedLocationId, staffOnly } from '../auth.js';
 import { hashToken } from './portal.js';
 import { raiseServiceAlert } from '../services/alerts.js';
@@ -151,7 +152,7 @@ async function failActivePrintJobs(run: QueryRunner, deviceId: string, error: st
 }
 
 /** Fail (server-side) any of the device's active jobs older than the TTL. */
-async function expireStalePrintJobs(deviceId: string): Promise<void> {
+export async function expireStalePrintJobs(deviceId: string): Promise<void> {
   const r = await query<{ payment_id: string | null }>(
     `UPDATE print_jobs SET status = 'failed', error = 'expired before printing'
      WHERE device_id = $1 AND status IN ('pending','sent') AND created_at < $2
@@ -161,6 +162,30 @@ async function expireStalePrintJobs(deviceId: string): Promise<void> {
   // M-2: an expired job releases its payment's print claim too.
   await releasePrintClaims(poolRunner, r.rows.map((x) => x.payment_id));
 }
+
+/**
+ * FPA-07 M2: background expiry sweep. Poll-time expiry alone meant a stale
+ * job sat 'pending' (and its payment kept its one-print claim, M-2) until
+ * the device happened to poll again — a powered-off unit's jobs never
+ * expired at all. This sweeps every device with stale active jobs;
+ * registered on a 5-minute interval in deviceRoutes below, gated like the
+ * sweeps in src/index.ts. Returns how many devices had jobs expired.
+ */
+export async function runPrintJobExpirySweep(): Promise<number> {
+  const stale = await query<{ device_id: string }>(
+    `SELECT DISTINCT device_id FROM print_jobs
+     WHERE status IN ('pending','sent') AND created_at < $1`,
+    [new Date(Date.now() - PRINT_JOB_TTL_MS)],
+  );
+  for (const row of stale.rows) {
+    await expireStalePrintJobs(row.device_id);
+  }
+  return stale.rows.length;
+}
+
+// FPA-07 M2: the sweep is registered once per process, not once per
+// deviceRoutes() call (tests and hot reloads build more than one app).
+let printSweepRegistered = false;
 
 function isUniqueViolation(e: unknown): boolean {
   const err = e as { code?: unknown; message?: unknown } | null;
@@ -229,6 +254,18 @@ async function maybeRaiseRepeatAlert(req: FastifyRequest, d: DeviceIdentity): Pr
 }
 
 export async function deviceRoutes(app: FastifyInstance) {
+  // FPA-07 M2: background print-job expiry sweep — every 5 minutes, gated
+  // the same way src/index.ts gates its sweeps (background jobs on, not
+  // the pg-mem test DB); the poll-time expiry calls below stay as the
+  // per-device fast path.
+  if (!printSweepRegistered && config.backgroundJobs && !config.usePgMem) {
+    printSweepRegistered = true;
+    const sweep = setInterval(() => {
+      void runPrintJobExpirySweep().catch((e) => app.log.error(e, '[device] print-job expiry sweep failed'));
+    }, 5 * 60_000);
+    sweep.unref();
+  }
+
   // ---- Pairing -------------------------------------------------------------
   // v0.8.14 (F11-1/F11-2): one generic error for unknown / used / expired —
   // distinguishable answers would confirm a probed code exists. The code is
@@ -422,8 +459,12 @@ export async function deviceRoutes(app: FastifyInstance) {
     );
     let serviceState = 'none';
     if (ev.rowCount > 0) {
-      if (ev.rows[0].type === 'call_waiter') serviceState = 'pending';
-      else if (Date.now() - new Date(ev.rows[0].created_at).getTime() < 20_000) serviceState = 'acked';
+      // FPA-07 M1: a call_waiter older than WAITER_CALL_MAX_AGE_MS (4h, the
+      // shared constant in floor.ts) is expired — it no longer reports
+      // 'pending', or a stale call lit the device forever.
+      if (ev.rows[0].type === 'call_waiter') {
+        if (Date.now() - new Date(ev.rows[0].created_at).getTime() < WAITER_CALL_MAX_AGE_MS) serviceState = 'pending';
+      } else if (Date.now() - new Date(ev.rows[0].created_at).getTime() < 20_000) serviceState = 'acked';
     }
 
     // v0.8.14 (F11-4): never advertise a job the fetch path would refuse

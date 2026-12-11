@@ -59,7 +59,7 @@ export async function staffRoutes(app: FastifyInstance) {
     if (u) {
       const r = await query(
         `SELECT id, pos_type, pos_location_ref, square_location_id, name, currency, tier, qr_ordering_enabled,
-                loyalty_enabled, loyalty_visits_required, loyalty_reward_text, google_review_url
+                loyalty_enabled, loyalty_visits_required, loyalty_reward_text, google_review_url, timezone
          FROM locations WHERE id = $1`,
         [u.location_id],
       );
@@ -67,7 +67,7 @@ export async function staffRoutes(app: FastifyInstance) {
     }
     const r = await query(
       `SELECT id, pos_type, pos_location_ref, square_location_id, name, currency, tier, qr_ordering_enabled,
-              loyalty_enabled, loyalty_visits_required, loyalty_reward_text, google_review_url
+              loyalty_enabled, loyalty_visits_required, loyalty_reward_text, google_review_url, timezone
        FROM locations ORDER BY name`,
     );
     return { locations: r.rows };
@@ -148,26 +148,69 @@ export async function staffRoutes(app: FastifyInstance) {
       loyalty_visits_required?: unknown;
       loyalty_reward_text?: unknown;
       google_review_url?: unknown;
+      timezone?: unknown;
     };
     const sets: string[] = [];
     const vals: unknown[] = [];
     let i = 1;
     if (typeof body.qr_ordering_enabled === 'boolean') {
+      // FPA-04 M2: QR ordering is a guest-facing demo behaviour — toggling
+      // it on the shared demo location changes the published demo.
+      await assertNotDemoLocation(id, 'QR ordering changes');
       sets.push(`qr_ordering_enabled = $${i++}`); vals.push(body.qr_ordering_enabled);
     }
     if (typeof body.loyalty_enabled === 'boolean') {
+      // FPA-04 M2: loyalty settings are guest-facing on the demo too.
+      await assertNotDemoLocation(id, 'Loyalty setting changes');
       sets.push(`loyalty_enabled = $${i++}`); vals.push(body.loyalty_enabled);
     }
     if (body.loyalty_visits_required !== undefined) {
       const n = Number(body.loyalty_visits_required);
       if (!Number.isInteger(n) || n < 2 || n > 50) throw badRequest('loyalty_visits_required must be 2-50');
+      // FPA-04 M2: see loyalty_enabled above.
+      await assertNotDemoLocation(id, 'Loyalty setting changes');
       sets.push(`loyalty_visits_required = $${i++}`); vals.push(n);
     }
     if (body.loyalty_reward_text !== undefined) {
       if (typeof body.loyalty_reward_text !== 'string' || !body.loyalty_reward_text.trim() || body.loyalty_reward_text.length > 100) {
         throw badRequest('loyalty_reward_text must be 1-100 characters');
       }
+      // FPA-04 M2: see loyalty_enabled above.
+      await assertNotDemoLocation(id, 'Loyalty setting changes');
       sets.push(`loyalty_reward_text = $${i++}`); vals.push(body.loyalty_reward_text.trim());
+    }
+    if (body.timezone !== undefined) {
+      // FB2 correction (B-M6): locations.timezone (migration 038) had
+      // NO setter anywhere — every location stayed on the
+      // America/Vancouver default, so a Toronto restaurant got
+      // Vancouver day-bucketing and receipt times forever. The setting
+      // lives here, with the location's other owner settings; the
+      // value must be a real IANA zone (Intl rejects anything else).
+      const tz = typeof body.timezone === 'string' ? body.timezone.trim() : '';
+      // FB2-B round 3 (R2-L5): store the CANONICAL zone, not the raw
+      // input. Intl accepts case variants ('america/toronto'), aliases
+      // ('Canada/Eastern') and — on newer Node — fixed-offset zones
+      // ('+05:00', 'Etc/GMT+5'); persisting the raw string would store
+      // all of those shapes verbatim. resolvedOptions() returns the
+      // canonical IANA name ('America/Toronto' for both variants
+      // above). Offset-style zones are rejected outright: a restaurant
+      // sits in a real zone, and a fixed offset is wrong half the year
+      // wherever DST applies.
+      let canonical: string | null = null;
+      if (tz && tz.length <= 64) {
+        try {
+          canonical = new Intl.DateTimeFormat('en-CA', { timeZone: tz }).resolvedOptions().timeZone;
+        } catch { canonical = null; }
+      }
+      const tzOk = !!canonical && (
+        canonical === 'UTC' ||
+        (canonical.includes('/') && !canonical.startsWith('Etc/') && !/^[+-]/.test(canonical))
+      );
+      if (!tzOk) throw badRequest('timezone must be a valid IANA timezone (e.g. America/Toronto)');
+      // Guest-facing on the demo (receipt times, report days) — same
+      // guard as the other guest-facing settings above.
+      await assertNotDemoLocation(id, 'Timezone changes');
+      sets.push(`timezone = $${i++}`); vals.push(canonical);
     }
     if (body.google_review_url !== undefined) {
       const url = typeof body.google_review_url === 'string' ? body.google_review_url.trim() : '';

@@ -47,6 +47,9 @@ export async function tableRoutes(app: FastifyInstance) {
     }
     const loc = await query(`SELECT id FROM locations WHERE id = $1`, [scopedId]);
     if (loc.rowCount === 0) throw badRequest('unknown location_id');
+    // FPA-04 M2: creating tables on the shared demo location would change
+    // the published demo's floor — refused for demo locations.
+    await assertNotDemoLocation(scopedId, 'Creating tables');
     // C-15: cumulative per-location ceiling (per-call caps alone let a
     // location grow tables without bound). 200 is far above any real
     // dining room. F6-13: the count + insert run under the location's
@@ -117,6 +120,9 @@ export async function tableRoutes(app: FastifyInstance) {
     if (t.rowCount === 0) throw notFound('not found');
     const table = t.rows[0];
     assertPortalLocation(req, table.location_id);
+    // FPA-04 M2: linking a real POS check to a demo table would seat the
+    // published demo with a live bill — refused for demo locations.
+    await assertNotDemoLocation(table.location_id, 'Linking checks');
     const ctx = await getLocationPos(table.location_id);
 
     // Legacy portal compat: square_order_id is only honored on Square locations.
@@ -284,6 +290,9 @@ export async function tableRoutes(app: FastifyInstance) {
     const tableId = (req.params as { id: string }).id;
     requirePortalRole(req, 'owner', 'manager');
     const tbl = await loadTableScoped(req, tableId);
+    // FPA-04 M2: freeing a demo table resets the published demo's live
+    // state — refused for demo locations.
+    await assertNotDemoLocation(tbl.location_id, 'Freeing tables');
     const force = (req.body as { force?: unknown } | null)?.force === true;
     const open = await query<{ id: string }>(`SELECT id FROM checks WHERE table_id = $1 AND state = 'OPEN'`, [tableId]);
     if (open.rowCount > 0 && !force) {
@@ -306,6 +315,14 @@ export async function tableRoutes(app: FastifyInstance) {
     if ((flip.rowCount ?? 0) === 0) {
       throw conflict('the table state changed while freeing; please retry', 'table_state_changed');
     }
+    // FPA-04 M1: freeing the table ends the party — any Service Recovery
+    // alert still open for it is moot, so auto-resolve them all. Without
+    // this, a forgotten open alert blocked (and now would absorb) every
+    // future signal for the table via uq_alert_open.
+    await query(
+      `UPDATE service_alerts SET status = 'resolved', resolved_at = now() WHERE table_id = $1 AND status = 'open'`,
+      [tableId],
+    );
     await query(`INSERT INTO events(id, table_id, type) VALUES ($1,$2,'freed')`, [randomUUID(), tableId]);
     await logAudit({
       actorType: req.portalUser ? 'portal_user' : 'staff_token',

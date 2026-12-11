@@ -6,7 +6,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { query } from '../db.js';
 import { hashPassword, verifyPasswordForm } from '../crypto.js';
 import { normalizeIp } from '../rate-limit.js';
-import { badRequest, unauthorized } from '../http.js';
+import { badRequest, httpError, unauthorized } from '../http.js';
+import { assertNotDemoLocation } from '../services/demo-guard.js';
 
 const TOKEN_TTL_DAYS = 7;
 
@@ -97,11 +98,17 @@ export interface PortalIdentity {
   email: string;
   role: string;
   location_id: string;
+  // FPA-02 M1: the identity carries the temp-password state so callers can
+  // enforce it server-side (previously getPortalUser never selected
+  // must_change_password and the flag was UI decoration only).
+  // temp_password_expires_at is an ISO string, or null when no temporary
+  // password is outstanding (migration 039).
+  must_change_password: boolean;
+  temp_password_expires_at: string | null;
 }
 
 interface PortalUser extends PortalIdentity {
   password_hash: string;
-  must_change_password?: boolean;
 }
 
 export function hashToken(token: string): string {
@@ -109,6 +116,29 @@ export function hashToken(token: string): string {
 }
 
 export async function portalRoutes(app: FastifyInstance): Promise<void> {
+  // FPA-02 M1: must_change_password is enforced SERVER-SIDE, not just by
+  // the portal UI. A user still on a temporary password may reach ONLY
+  // the change-password, logout and current-user (/me) endpoints of this
+  // module; any other route registered here answers
+  // 403 { error: 'password_change_required' }. (Other modules read the
+  // flag off the PortalIdentity getPortalUser returns — e.g. the portal
+  // check-detail path in routes/customer.ts enforces the same 403.)
+  const MUST_CHANGE_ALLOWED = new Set([
+    '/api/portal/change-password',
+    '/api/portal/logout',
+    '/api/portal/me',
+  ]);
+  app.addHook('preHandler', async (req: FastifyRequest) => {
+    const path = req.url.split('?')[0];
+    if (path === '/api/portal/login' || MUST_CHANGE_ALLOWED.has(path)) return;
+    const m = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(req.headers.authorization ?? '');
+    if (!m) return; // no token: the route's own auth check answers 401
+    const me = await getPortalUser(m[1]);
+    if (me?.must_change_password) {
+      throw httpError(403, 'password_change_required', 'password_change_required');
+    }
+  });
+
   // Public: exchange email+password for a bearer token.
   // Generic error on failure (no user enumeration). Rate-limited per IP.
   app.post('/api/portal/login', async (req: FastifyRequest, reply: FastifyReply) => {
@@ -134,7 +164,7 @@ export async function portalRoutes(app: FastifyInstance): Promise<void> {
     reserveLogin(ipKey, emailKey);
     try {
       const u = await query<PortalUser>(
-        `SELECT id, email, password_hash, role, location_id, must_change_password FROM portal_users WHERE email = $1`,
+        `SELECT id, email, password_hash, role, location_id, must_change_password, temp_password_expires_at FROM portal_users WHERE email = $1`,
         [email],
       );
       const user = u.rows[0];
@@ -145,6 +175,15 @@ export async function portalRoutes(app: FastifyInstance): Promise<void> {
         bumpFailure(loginAttempts, ipKey);
         bumpFailure(loginAttemptsByEmail, emailKey);
         throw unauthorized('invalid email or password');
+      }
+      // FPA-02 M1: an EXPIRED temporary password (migration 039) no longer
+      // logs in at all — the owner must be re-provisioned / reset by the
+      // admin. NULL expiry = no temp password outstanding (or legacy row).
+      if (user.must_change_password === true && user.temp_password_expires_at) {
+        const expiresAt = new Date(user.temp_password_expires_at).getTime();
+        if (Number.isFinite(expiresAt) && expiresAt <= Date.now()) {
+          throw httpError(401, 'temp_password_expired', 'temp_password_expired');
+        }
       }
       // Success: past failures against this email stop counting (the owner
       // typo'd a few times, then got in — no lingering lockout debt).
@@ -195,6 +234,10 @@ export async function portalRoutes(app: FastifyInstance): Promise<void> {
     const m = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(req.headers.authorization ?? '');
     const me = m ? await getPortalUser(m[1]) : null;
     if (!me) throw unauthorized('invalid or expired session');
+    // FPA-04 M2 (portal leg): the shared demo location's owner credential
+    // is published with the demo — changing it would lock every prospect
+    // (and the founder) out of the demo, so the demo guard refuses it.
+    await assertNotDemoLocation(me.location_id, 'password change');
     const body = (req.body ?? {}) as Record<string, unknown>;
     const current = typeof body.current_password === 'string' ? body.current_password : '';
     const next = typeof body.new_password === 'string' ? body.new_password : '';
@@ -211,15 +254,35 @@ export async function portalRoutes(app: FastifyInstance): Promise<void> {
     if (!user) throw unauthorized('invalid or expired session');
     const form = await verifyPasswordForm(current, user.password_hash);
     if (form === null) throw unauthorized('current password is incorrect');
-    await query(`UPDATE portal_users SET password_hash = $1, must_change_password = false WHERE id = $2`, [
-      await hashPassword(next),
-      user.id,
-    ]);
+    // FPA-02 M1: a successful change clears the temp-password expiry too —
+    // no temporary password is outstanding once the owner sets their own.
+    await query(
+      `UPDATE portal_users SET password_hash = $1, must_change_password = false, temp_password_expires_at = NULL WHERE id = $2`,
+      [await hashPassword(next), user.id],
+    );
     await query(`DELETE FROM portal_tokens WHERE user_id = $1 AND token_hash <> $2`, [
       user.id,
       hashToken(m![1]),
     ]);
     return { ok: true };
+  });
+
+  // Authenticated: the current user (FPA-02 M1: one of the three endpoints
+  // a must-change-password user may still reach — the portal UI reads the
+  // flag from here to drive the forced change screen).
+  app.get('/api/portal/me', async (req: FastifyRequest) => {
+    const m = /^Bearer[ \t]+(\S+)[ \t]*$/i.exec(req.headers.authorization ?? '');
+    const me = m ? await getPortalUser(m[1]) : null;
+    if (!me) throw unauthorized('invalid or expired session');
+    return {
+      user: {
+        id: me.id,
+        email: me.email,
+        role: me.role,
+        location_id: me.location_id,
+        must_change_password: me.must_change_password,
+      },
+    };
   });
 
   // Authenticated: invalidate the calling token (logout).
@@ -238,18 +301,32 @@ export async function isValidPortalToken(presented: string): Promise<boolean> {
 /** Resolve a portal bearer token to the user's identity (null when invalid/expired). */
 export async function getPortalUser(presented: string): Promise<PortalIdentity | null> {
   if (!presented) return null;
+  let row: PortalIdentity | undefined;
   try {
     const r = await query<PortalIdentity>(
-      `SELECT u.id, u.email, u.role, u.location_id
+      `SELECT u.id, u.email, u.role, u.location_id, u.must_change_password, u.temp_password_expires_at
        FROM portal_tokens t JOIN portal_users u ON u.id = t.user_id
        WHERE t.token_hash = $1 AND t.expires_at > now()`,
       [hashToken(presented)],
     );
-    return r.rows[0] ?? null;
+    row = r.rows[0];
   } catch (e) {
-    // Fail closed, but never silently: a broken lookup (e.g. migration 003 not
-    // applied yet) must be visible in the logs, not look like a bad token.
+    // FPA-02 M2: a DB error is NOT an invalid token. The old catch returned
+    // null for ANY failure, callers answered 401, and the portal dropped
+    // the session token on every transient DB blip. A genuine no-row
+    // result still returns null (→ 401); a lookup FAILURE surfaces as a
+    // retryable 503 so the client keeps its token and retries.
     console.error('[portal] getPortalUser lookup failed:', e);
-    return null;
+    throw httpError(503, 'portal authentication is temporarily unavailable — please retry', 'portal_auth_unavailable');
   }
+  if (!row) return null;
+  // FPA-02 M1: normalize the temp-password fields (pg returns TIMESTAMPTZ
+  // as a Date, pg-mem as a string) for the identity's consumers.
+  const rawExpiry: unknown = row.temp_password_expires_at;
+  return {
+    ...row,
+    must_change_password: row.must_change_password === true,
+    temp_password_expires_at:
+      rawExpiry instanceof Date ? rawExpiry.toISOString() : typeof rawExpiry === 'string' ? rawExpiry : null,
+  };
 }

@@ -14,7 +14,7 @@ import type { FastifyInstance } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { query } from '../db.js';
 import { badRequest } from '../http.js';
-import { rateLimit } from '../rate-limit.js';
+import { rateLimit, normalizeIp } from '../rate-limit.js';
 import { config } from '../config.js';
 import { sendDemoAccessEmail } from '../services/email.js';
 
@@ -52,7 +52,10 @@ export async function demoAccessRoutes(app: FastifyInstance) {
     name: 'demo-access',
     windowMs: 60 * 60_000,
     max: 5,
-    key: (req) => `ip:${req.ip}`,
+    // FPA-04 M5: key on normalizeIp (IPv6 /64 grouping, F5-5) like the
+    // default limiter key — the raw req.ip let one /64 mint unlimited
+    // fresh 5/hour buckets, one per address.
+    key: (req) => `ip:${normalizeIp(req.ip)}`,
   });
 
   app.options('/api/demo-access-requests', async (req, reply) => {

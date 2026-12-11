@@ -7,7 +7,7 @@ import { FastifyInstance } from 'fastify';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { query, withTx } from '../db.js';
 import { config } from '../config.js';
-import { rateLimit } from '../rate-limit.js';
+import { normalizeIp, rateLimit } from '../rate-limit.js';
 import { getCachedMenu, getCheckPos, getLocationPos } from '../services/pos/context.js';
 import { PosCheckDetail } from '../services/pos/types.js';
 import { CARD_NONCE_RE, parsePaymentBody, payCheck } from '../services/payments.js';
@@ -100,6 +100,73 @@ async function cachedCheckDetail(ctx: Awaited<ReturnType<typeof getCheckPos>>, c
 // cached snapshot too — a guest poll must never serve the pre-cash bill.
 export function invalidateCheckDetail(checkDbId: string): void {
   detailCache.delete(checkDbId);
+}
+
+// FPA-05 M2: receipt timestamps render in the LOCATION's timezone
+// (locations.timezone, migration 038) with the zone labelled — the old
+// toLocaleString('en-CA') used the SERVER's zone, so a Toronto guest's
+// receipt showed Vancouver time with nothing saying so. Falls back to
+// America/Vancouver (the launch market / migration default) when the
+// location has no zone or an unrecognised one.
+function formatReceiptTimestamp(value: unknown, timeZone?: string | null): string {
+  const d = new Date(value as string);
+  const opts = (tz: string): Intl.DateTimeFormatOptions => ({
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    timeZoneName: 'short',
+  });
+  const tz = typeof timeZone === 'string' && timeZone.trim() ? timeZone.trim() : 'America/Vancouver';
+  try {
+    return new Intl.DateTimeFormat('en-CA', opts(tz)).format(d);
+  } catch {
+    return new Intl.DateTimeFormat('en-CA', opts('America/Vancouver')).format(d);
+  }
+}
+
+// FPA-05 M4: failed-payment lockout counters, per (check, payer IP). The
+// old ceiling counted FAILED rows per CHECK from the DB, so one card
+// tester's 10 failures locked EVERY guest at the table out of paying.
+// Per-IP counting is in-memory (following src/rate-limit.ts patterns:
+// fixed window, periodic prune); the DB count survives only as a much
+// higher whole-check sanity ceiling in the pay route.
+const payFailuresByIp = new Map<string, { count: number; resetAt: number }>();
+const PAY_FAIL_WINDOW_MS = 15 * 60 * 1000;
+const PAY_FAIL_PER_IP_LIMIT = 10;
+const PAY_FAIL_PER_CHECK_CEILING = 50;
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of payFailuresByIp) if (now >= v.resetAt) payFailuresByIp.delete(k);
+}, 60 * 1000).unref();
+
+function payIpFailureCount(key: string): number {
+  const e = payFailuresByIp.get(key);
+  if (!e || Date.now() >= e.resetAt) return 0;
+  return e.count;
+}
+
+function bumpPayIpFailure(key: string): void {
+  const now = Date.now();
+  const e = payFailuresByIp.get(key);
+  if (!e || now >= e.resetAt) {
+    payFailuresByIp.set(key, { count: 1, resetAt: now + PAY_FAIL_WINDOW_MS });
+    return;
+  }
+  e.count += 1;
+}
+
+async function countRecentFailedPayments(checkId: string): Promise<number> {
+  const r = await query<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM payments
+      WHERE check_id = $1 AND status = 'FAILED'
+        AND created_at > now() - interval '15 minutes'`,
+    [checkId],
+  );
+  return r.rows[0]?.n ?? 0;
 }
 
 // C-9: an order attempt is FAILED only on a DEFINITIVE error (a 4xx that
@@ -276,6 +343,13 @@ export async function customerRoutes(app: FastifyInstance) {
       const bearer = extractBearer(req.headers.authorization);
       const user = bearer ? await getPortalUser(bearer) : null;
       if (user) {
+        // FPA-02 M1: a portal user still on a temporary password may reach
+        // only the change-password / logout / current-user endpoints —
+        // every other portal surface (this check detail included) answers
+        // 403 until the password is changed.
+        if (user.must_change_password) {
+          throw httpError(403, 'password_change_required', 'password_change_required');
+        }
         row = await loadCheckRow(ref, { locationId: user.location_id });
       } else if (bearer && isValidStaffToken(bearer)) {
         row = await loadCheckRow(ref);
@@ -339,6 +413,14 @@ export async function customerRoutes(app: FastifyInstance) {
     if (!item) throw badRequest('item_index is out of range for this bill');
     const expectedFp = `${item.name}|${item.quantity}|${item.amountCents}`;
     if (fingerprint !== expectedFp) throw badRequest('fingerprint does not match the bill item');
+    // FB2 round 3 (R2-H1): how many LIVE lines carry this fingerprint.
+    // claimItem's paid gate is count-aware — a fingerprint names a dish
+    // (name|qty|amount), not a line, so one paid line must not block its
+    // unpaid identical twins; the gate refuses only once every live
+    // occurrence of the fingerprint is settled.
+    const liveFpCount = detail.items.reduce(
+      (n, it) => n + (`${it.name}|${it.quantity}|${it.amountCents}` === expectedFp ? 1 : 0), 0,
+    );
     // v0.10.3 (C3-4-3): per-device claim cap — one phone must not hold every
     // item on the bill hostage for the 3h claim lifetime. 20 covers a guest
     // paying for a whole family; beyond it, pay the full bill instead.
@@ -347,7 +429,7 @@ export async function customerRoutes(app: FastifyInstance) {
     if (!heldIndexes.includes(itemIndex) && heldIndexes.length >= MAX_CLAIMS_PER_DEVICE) {
       throw conflict('you have claimed the maximum number of items — pay for those first, or pay the full bill', 'too_many_claims');
     }
-    const mine = await claimItem(row.id, itemIndex, fingerprint, deviceId);
+    const mine = await claimItem(row.id, itemIndex, fingerprint, deviceId, liveFpCount);
     if (!mine) throw conflict('that item was just claimed by someone else at your table', 'item_claimed');
     return { ok: true };
   });
@@ -414,16 +496,19 @@ export async function customerRoutes(app: FastifyInstance) {
       }
       // v0.10.3 (C3-4-6): failed-attempt ceiling per check. The per-token
       // limiter alone allowed 30 charge attempts/min/token — enough to
-      // card-test against one bill. Ten definitive failures in 15 minutes
-      // locks further NEW attempts (replays of an existing key still
-      // resolve below); staff can still record payment at the counter.
-      const failedAttempts = await query<{ n: number }>(
-        `SELECT COUNT(*)::int AS n FROM payments
-          WHERE check_id = $1 AND status = 'FAILED'
-            AND created_at > now() - interval '15 minutes'`,
-        [row.id],
-      );
-      if (failedAttempts.rows[0].n >= 10) {
+      // card-test against one bill.
+      // FPA-05 M4: the lockout is now scoped per PAYER IP (in-memory
+      // counter, bumped below only when an attempt actually records a
+      // FAILED payment): 10 failures in 15 minutes locks out THAT IP, not
+      // every guest at the table. The DB per-check count remains only as
+      // a much higher sanity ceiling (50/15 min) against distributed
+      // card testing. Replays of an existing key still resolve below;
+      // staff can still record payment at the counter.
+      const ipFailKey = `${row.id}:${normalizeIp(req.ip)}`;
+      if (payIpFailureCount(ipFailKey) >= PAY_FAIL_PER_IP_LIMIT) {
+        throw httpError(429, 'too many failed payment attempts — please ask staff for help');
+      }
+      if ((await countRecentFailedPayments(row.id)) >= PAY_FAIL_PER_CHECK_CEILING) {
         throw httpError(429, 'too many failed payment attempts on this bill — please ask staff for help');
       }
     }
@@ -461,7 +546,19 @@ export async function customerRoutes(app: FastifyInstance) {
     const paidClaimIndexes = p.mode === 'items' && typeof dev === 'string' && dev
       ? await listDeviceClaimIndexes(row.id, dev).catch(() => [] as number[])
       : null;
-    const result = await payCheck({ checkRef: ref, checkId: row.id, ...p, source: { kind: 'card', nonce }, clientIp: req.ip });
+    // FPA-05 M4: a DEFINITIVE payment failure (payCheck's 402 — the POS
+    // rejected the card outright; in the DB that attempt is the one
+    // recorded FAILED) bumps this payer IP's in-memory counter. Successful
+    // payments return normally and never count; POS-unavailable 503s and
+    // validation errors are not card failures and never count either.
+    const ipFailKey = `${row.id}:${normalizeIp(req.ip)}`;
+    let result: Awaited<ReturnType<typeof payCheck>>;
+    try {
+      result = await payCheck({ checkRef: ref, checkId: row.id, ...p, source: { kind: 'card', nonce }, clientIp: req.ip });
+    } catch (e) {
+      if ((e as { statusCode?: unknown })?.statusCode === 402) bumpPayIpFailure(ipFailKey);
+      throw e;
+    }
     // The bill just changed — never serve the pre-payment snapshot again.
     invalidateCheckDetail(row.id);
     // Group Pay (idea 2): a successful payment releases claims — the payer's
@@ -731,7 +828,7 @@ export async function customerRoutes(app: FastifyInstance) {
   app.post('/api/t/:token/receipt-email', { preHandler: tokenWriteLimiter }, async (req) => {
     const { token } = req.params as { token: string };
     const t = await query(
-      `SELECT t.id, t.name AS table_name, t.location_id, l.name AS location_name, l.demo AS location_demo
+      `SELECT t.id, t.name AS table_name, t.location_id, l.name AS location_name, l.demo AS location_demo, l.timezone AS location_timezone
        FROM tables t JOIN locations l ON l.id = t.location_id WHERE t.qr_token = $1`,
       [token],
     );
@@ -789,11 +886,25 @@ export async function customerRoutes(app: FastifyInstance) {
         restaurantName: t.rows[0].location_name || 'Smart Table',
         tableName: t.rows[0].table_name,
         items,
+        // FPA-02 M3 / FPA-05 M3: `items` is the WHOLE check but this guest
+        // paid only their share — pass the share and tip separately so the
+        // email reconciles (share line + tip line + share-plus-tip total)
+        // instead of listing whole-check items beside a partial total.
+        // FB2 correction (B-L2): the old comment here claimed tender
+        // amounts are tip-inclusive — that law is about POS TENDERS
+        // (a Square tender's amount includes its tip). THIS row is our
+        // own payments table, where amount_cents is the share EXCLUDING
+        // tip (the charge total is amount_cents + tip_cents — see
+        // payCheck). totalCents = amount + tip is correct BECAUSE the
+        // stored amount excludes the tip; do not "fix" the math on the
+        // strength of the tender rule.
+        shareCents: pay.amount_cents,
+        tipCents: pay.tip_cents,
         totalCents: pay.amount_cents + pay.tip_cents,
         currency: pay.currency || 'CAD',
-        // v0.10.3 (C3-4 Low): pin the locale — the server's default locale
-        // decided the date format guests saw.
-        paidAt: new Date(pay.created_at).toLocaleString('en-CA'),
+        // FPA-05 M2: the location's timezone, labelled (was: server-zone
+        // toLocaleString('en-CA') with no zone shown).
+        paidAt: formatReceiptTimestamp(pay.created_at, t.rows[0].location_timezone),
       });
     } catch (e) {
       await query(`UPDATE payments SET receipt_emailed_at = NULL WHERE id = $1`, [pay.id]).catch(() => undefined);
@@ -819,7 +930,7 @@ export async function customerRoutes(app: FastifyInstance) {
   app.post('/api/t/:token/receipt-print', { preHandler: tokenWriteLimiter }, async (req) => {
     const { token } = req.params as { token: string };
     const t = await query(
-      `SELECT t.id, t.name AS table_name, t.location_id, l.name AS location_name, l.demo AS location_demo, l.tier AS location_tier
+      `SELECT t.id, t.name AS table_name, t.location_id, l.name AS location_name, l.demo AS location_demo, l.tier AS location_tier, l.timezone AS location_timezone
        FROM tables t JOIN locations l ON l.id = t.location_id WHERE t.qr_token = $1`,
       [token],
     );
@@ -888,8 +999,9 @@ export async function customerRoutes(app: FastifyInstance) {
       amountCents: pay.amount_cents,
       tipCents: pay.tip_cents,
       currency: pay.currency || 'CAD',
-      // v0.10.3 (C3-4 Low): pinned locale, same as the email receipt.
-      paidAt: new Date(pay.created_at).toLocaleString('en-CA'),
+      // FPA-05 M2: the location's timezone, labelled — same rule as the
+      // email receipt above.
+      paidAt: formatReceiptTimestamp(pay.created_at, t.rows[0].location_timezone),
     });
     const jobId = randomUUID();
     try {

@@ -67,9 +67,24 @@ export async function refundRoutes(app: FastifyInstance): Promise<void> {
     // v0.8.12 (F9-3): refunds move real money at the POS — refused for
     // demo locations (owner-demo prospects share the demo location).
     if (locationId) await assertNotDemoLocation(locationId, 'Refunds');
+    // FPA-11 M1: amount_cents PRESENT but not a positive integer
+    // (string / null / NaN / negative / non-integer) is a 400 — the old
+    // coercion turned it into `undefined`, and the service then
+    // silently refunded the FULL refundable remainder.
+    let amountCents: number | undefined;
+    if (body.amount_cents !== undefined) {
+      if (
+        typeof body.amount_cents !== 'number' ||
+        !Number.isSafeInteger(body.amount_cents) ||
+        body.amount_cents <= 0
+      ) {
+        throw badRequest('amount_cents must be a positive integer');
+      }
+      amountCents = body.amount_cents;
+    }
     return refundPayment({
       paymentRowId: paymentId,
-      amountCents: typeof body.amount_cents === 'number' ? body.amount_cents : undefined,
+      amountCents,
       reason: typeof body.reason === 'string' ? body.reason.slice(0, 190) : undefined,
       idempotencyKey: typeof body.idempotency_key === 'string' ? body.idempotency_key : '',
       // F-9: the service re-asserts the scope and records the actor.
