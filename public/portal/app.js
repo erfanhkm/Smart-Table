@@ -1,4 +1,4 @@
-/* Smart Table — Restaurant Portal (v0.10.12)
+/* Smart Table — Restaurant Portal (v0.10.13)
  * Served from /portal/app.js with a strict Content-Security-Policy
  * (no inline script). The network layer below has no DOM *rendering*
  * dependencies; it uses sessionStorage only for the auth token. */
@@ -403,6 +403,9 @@ const PortalAPI = {
       id: c.id,
       total_money: { amount: c.total_cents, currency: c.currency },
       items: c.display_label || '',
+      // FPA-15 M5: carry the open time through (the route's opened_at)
+      // so the link-check picker label can show it, like the dashboard's.
+      created_at: c.opened_at || c.created_at || null,
     }));
   },
   /** Starts Square OAuth for this user; returns the Square authorize URL to navigate to. */
@@ -1039,16 +1042,19 @@ async function getLiveOrders() {
     tablesCache = oRes.tables.map((t) => ({ id: t.id, name: t.name, state: t.state, checkId: t.open_order_id || null }));
   }
   // I-1: prefer the one-request aggregate; fall back to the per-table
-  // fan-out only if the aggregate route itself fails.
+  // fan-out only if the aggregate route itself is genuinely missing.
   try {
     const agg = await PortalAPI.getOpenChecksDetail();
     return { orders: agg.orders, waiter_calls: oRes.waiter_calls || [], fetchedAt: agg.fetchedAt, stale: agg.stale };
   } catch (e) {
-    // F7-2: NEVER fan out on a throttle or transient server failure —
-    // multiplying requests per table is exactly what turns a 429 into an
-    // outage for every other tab and the guests' payment pages.
-    if (e && (e.status === 429 || e.status >= 500)) throw e;
-    /* otherwise fall through to the legacy per-table flow */
+    // FPA-15 M2 (supersedes the F7-2 fall-through): fan out ONLY on a
+    // 404 — the one answer that proves the aggregate route is not
+    // deployed. Everything else rethrows: a 429/5xx must not multiply
+    // requests per table (F7-2), and a status-less error (abort,
+    // network failure, expired session) must not either — the fan-out
+    // on a many-table location is what produced the ~200s stall.
+    if (!e || e.status !== 404) throw e;
+    /* 404: fall through to the legacy per-table flow */
   }
   const openTables = (oRes.tables || []).filter((t) => t.open_order_id);
   const orders = await mapCapped(openTables, 3, async (t) => {
@@ -1215,24 +1221,43 @@ async function loadOrderPayments(checkRef, seq, tableName) {
   // must not land under another table's header.
   if (seq !== detailSeq) return;
   const rows = (data.payments || []).filter((p) => p.status === 'AUTHORIZED' || p.status === 'COMPLETED');
-  if (!rows.length) {
+  // FPA-15 M4: PENDING rows used to be filtered out entirely, so a
+  // stranded payment (guest charged-or-held, never settled) was
+  // invisible to staff. They render in their own section below, with
+  // amount + age, and deliberately get NO refund action — they are
+  // not settled money.
+  const pending = (data.payments || []).filter((p) => p.status === 'PENDING');
+  if (!rows.length && !pending.length) {
     box.innerHTML = '';
     return;
   }
   box.innerHTML =
-    '<div style="margin-top:16px"><strong>Payments</strong></div>' +
-    rows
-      .map((p) => {
-        const total = num(p.amount_cents) + num(p.tip_cents);
-        const label = p.payer_label || 'Payment';
-        const refunded = p.refunded_cents > 0 ? ` <span class="chip">refunded ${money(p.refunded_cents, p.currency || 'CAD')}</span>` : '';
-        const btn =
-          p.refundable_cents > 0
-            ? `<button class="btn btn-sm" data-refund="${esc(p.id)}" data-max="${num(p.refundable_cents)}" data-cur="${esc(p.currency || 'CAD')}">Refund</button>`
-            : '<span class="chip">fully refunded</span>';
-        return `<div class="bill-line"><span>${esc(label)} — ${money(total, p.currency || 'CAD')}${refunded}</span><span>${btn}</span></div>`;
-      })
-      .join('');
+    (rows.length
+      ? '<div style="margin-top:16px"><strong>Payments</strong></div>' +
+        rows
+          .map((p) => {
+            const total = num(p.amount_cents) + num(p.tip_cents);
+            const label = p.payer_label || 'Payment';
+            const refunded = p.refunded_cents > 0 ? ` <span class="chip">refunded ${money(p.refunded_cents, p.currency || 'CAD')}</span>` : '';
+            const btn =
+              p.refundable_cents > 0
+                ? `<button class="btn btn-sm" data-refund="${esc(p.id)}" data-max="${num(p.refundable_cents)}" data-cur="${esc(p.currency || 'CAD')}">Refund</button>`
+                : '<span class="chip">fully refunded</span>';
+            return `<div class="bill-line"><span>${esc(label)} — ${money(total, p.currency || 'CAD')}${refunded}</span><span>${btn}</span></div>`;
+          })
+          .join('')
+      : '') +
+    (pending.length
+      ? '<div style="margin-top:16px"><strong>Pending / needs attention</strong></div>' +
+        pending
+          .map((p) => {
+            const total = num(p.amount_cents) + num(p.tip_cents);
+            const label = p.payer_label || 'Payment';
+            const age = p.created_at ? ` · started ${esc(timeAgo(p.created_at))}` : '';
+            return `<div class="bill-line"><span>${esc(label)} — ${money(total, p.currency || 'CAD')}${age}</span><span><span class="chip">pending</span></span></div>`;
+          })
+          .join('')
+      : '');
   box.querySelectorAll('[data-refund]').forEach((b) =>
     b.addEventListener('click', () => startRefund(b.dataset.refund, Number(b.dataset.max), b.dataset.cur, checkRef, tableName)),
   );
@@ -1554,6 +1579,67 @@ function wireDrawerFooter(table) {
 }
 
 let linkBusy = false;
+
+/* FPA-15 M5: picker labels mirror the dashboard drawer's (id suffix ·
+   total · time · items summary) — an amount alone cannot tell two
+   same-total open orders apart. */
+function linkOrderLabel(o) {
+  const parts = [
+    '…' + String(o.id || '').slice(-6),
+    money(o.total_money && o.total_money.amount, o.total_money && o.total_money.currency),
+  ];
+  if (o.created_at) {
+    const when = new Date(o.created_at).toLocaleTimeString();
+    if (when && when !== 'Invalid Date') parts.push(when);
+  }
+  const items = String(o.items || '').slice(0, 60);
+  if (items) parts.push(items);
+  return parts.join(' · ');
+}
+
+/* FPA-15 M5: other open orders carrying the SAME total as the chosen
+   one — the duplicate-total ambiguity the confirmation step warns on. */
+function sameTotalOrders(order, orders) {
+  const amt = order && order.total_money ? order.total_money.amount : null;
+  if (amt == null) return [];
+  return (orders || []).filter(
+    (o) => o.id !== order.id && o.total_money && o.total_money.amount === amt,
+  );
+}
+
+/* FPA-15 M5: the confirmation step — Link never calls the API
+   directly; staff first see exactly which order goes to which table. */
+function showLinkConfirm(table, order, orders) {
+  const dupes = sameTotalOrders(order, orders);
+  $('drawer-body').innerHTML = `
+    <h4 style="margin-bottom:10px">Confirm link</h4>
+    <p class="inline-note">Link order ${esc(linkOrderLabel(order))} to ${esc(table.name)}?</p>
+    ${dupes.length ? `<div class="inline-note" style="border-color:#fca5a5;background:#fef2f2;color:#991b1b">Warning: ${dupes.length} other open order${dupes.length === 1 ? '' : 's'} ha${dupes.length === 1 ? 's' : 've'} the same total (${esc(money(order.total_money && order.total_money.amount, order.total_money && order.total_money.currency))}). Check the time and items above are the right order before confirming.</div>` : ''}
+    <div class="modal-actions" style="justify-content:flex-start">
+      <button class="btn" id="btn-cancel-link">Back</button>
+      <button class="btn btn-primary" id="btn-confirm-link">Confirm Link</button>
+    </div>`;
+  $('drawer-footer').innerHTML = '';
+  $('btn-cancel-link').addEventListener('click', () => showLinkCheck(table));
+  $('btn-confirm-link').addEventListener('click', async () => {
+    if (linkBusy) return;
+    linkBusy = true;
+    const btn = $('btn-confirm-link');
+    btn.disabled = true;
+    try {
+      await PortalAPI.linkCheck(table.id, order.id);
+      closeDrawer();
+      await renderView(currentView);
+      if (currentView !== 'overview') await renderOverview();
+    } catch (e) {
+      if (!(e instanceof AuthExpired)) alert(e.message);
+    } finally {
+      linkBusy = false;
+      btn.disabled = false;
+    }
+  });
+}
+
 async function showLinkCheck(table) {
   const seqAtEntry = drawerSeq;
   let orders;
@@ -1573,7 +1659,7 @@ async function showLinkCheck(table) {
     <label class="f-label" for="link-order">Open order</label>
     <select class="form-control" id="link-order">
       <option value="">Select an order…</option>
-      ${orders.map((o) => `<option value="${esc(o.id)}">${esc(money(o.total_money && o.total_money.amount, o.total_money && o.total_money.currency))} — ${esc(o.items || (o.id || '').slice(0, 8))}</option>`).join('')}
+      ${orders.map((o) => `<option value="${esc(o.id)}">${esc(linkOrderLabel(o))}</option>`).join('')}
     </select>
     <div class="modal-actions" style="justify-content:flex-start">
       <button class="btn btn-primary" id="btn-do-link">Link Check</button>
@@ -1583,20 +1669,11 @@ async function showLinkCheck(table) {
     if (linkBusy) return;
     const orderId = $('link-order').value;
     if (!orderId) { alert('Select an order first.'); return; }
-    linkBusy = true;
-    const btn = $('btn-do-link');
-    btn.disabled = true;
-    try {
-      await PortalAPI.linkCheck(table.id, orderId);
-      closeDrawer();
-      await renderView(currentView);
-      if (currentView !== 'overview') await renderOverview();
-    } catch (e) {
-      if (!(e instanceof AuthExpired)) alert(e.message);
-    } finally {
-      linkBusy = false;
-      btn.disabled = false;
-    }
+    const order = orders.find((o) => o.id === orderId);
+    if (!order) { alert('Select an order first.'); return; }
+    // FPA-15 M5: confirmation first — linkCheck runs only from
+    // showLinkConfirm's Confirm button.
+    showLinkConfirm(table, order, orders);
   });
 }
 
@@ -2296,6 +2373,9 @@ async function renderSettings() {
   if (loc0) {
     const loyCard = document.createElement('div');
     loyCard.className = 'card';
+    // FPA-15 M1: the review-link copy must describe the UNGATED flow
+    // (2026-11-11 NO-GATING rule) — every guest gets the Google link
+    // plus the private feedback option, whatever their rating.
     loyCard.innerHTML = `
       <h4>Loyalty Program</h4>
       <p class="inline-note">Guests join with just their phone number — no account. After N visits they earn your reward.</p>
@@ -2312,10 +2392,19 @@ async function renderSettings() {
       <div style="margin-top:8px"><button class="btn btn-primary" id="loyalty-save">Save Loyalty</button></div>
       <div class="inline-note" id="loyalty-note"></div>
       <h4 style="margin-top:16px;">Google Review Link</h4>
-      <p class="inline-note">Guests who rate 4-5 stars get this link. Find it in your Google Business profile → Share review form.</p>
+      <p class="inline-note">Every guest sees this link after paying, whatever their rating — alongside a private feedback option. Find it in your Google Business profile → Share review form.</p>
       <input class="form-control" id="review-url" type="url" placeholder="https://g.page/..." value="${esc(loc0.google_review_url ?? '')}" style="width:100%;">
       <div style="margin-top:8px"><button class="btn btn-primary" id="review-save">Save Review Link</button></div>
       <div class="inline-note" id="review-note"></div>
+      <h4 style="margin-top:16px;">Timezone</h4>
+      <p class="inline-note">Daily reports and guest receipts use your restaurant's timezone. Set it to where the restaurant actually is — the default is Vancouver (Pacific).</p>
+      <select class="form-control" id="tz-select" style="width:100%;">
+        ${['America/Vancouver', 'America/Whitehorse', 'America/Dawson', 'America/Creston', 'America/Dawson_Creek', 'America/Fort_Nelson', 'America/Edmonton', 'America/Yellowknife', 'America/Inuvik', 'America/Cambridge_Bay', 'America/Regina', 'America/Swift_Current', 'America/Winnipeg', 'America/Rankin_Inlet', 'America/Iqaluit', 'America/Atikokan', 'America/Thunder_Bay', 'America/Toronto', 'America/Blanc-Sablon', 'America/Halifax', 'America/Glace_Bay', 'America/Moncton', 'America/Goose_Bay', 'America/St_Johns', 'America/Phoenix', 'America/Los_Angeles', 'America/Chicago', 'America/New_York']
+          .map((z) => `<option value="${z}" ${loc0.timezone === z ? 'selected' : ''}>${z.replace(/_/g, ' ')}</option>`).join('')}
+        ${loc0.timezone && !['America/Vancouver', 'America/Whitehorse', 'America/Dawson', 'America/Creston', 'America/Dawson_Creek', 'America/Fort_Nelson', 'America/Edmonton', 'America/Yellowknife', 'America/Inuvik', 'America/Cambridge_Bay', 'America/Regina', 'America/Swift_Current', 'America/Winnipeg', 'America/Rankin_Inlet', 'America/Iqaluit', 'America/Atikokan', 'America/Thunder_Bay', 'America/Toronto', 'America/Blanc-Sablon', 'America/Halifax', 'America/Glace_Bay', 'America/Moncton', 'America/Goose_Bay', 'America/St_Johns', 'America/Phoenix', 'America/Los_Angeles', 'America/Chicago', 'America/New_York'].includes(loc0.timezone) ? `<option value="${esc(loc0.timezone)}" selected>${esc(loc0.timezone)}</option>` : ''}
+      </select>
+      <div style="margin-top:8px"><button class="btn btn-primary" id="tz-save">Save Timezone</button></div>
+      <div class="inline-note" id="tz-note"></div>
       <h4 style="margin-top:16px;">Recent Guest Feedback</h4>
       <div id="feedback-list"><p class="inline-note">Loading…</p></div>`;
     box.appendChild(loyCard);
@@ -2344,6 +2433,22 @@ async function renderSettings() {
         const res = await request(`/api/locations/${encodeURIComponent(loc0.id)}`, {
           method: 'PATCH',
           body: { google_review_url: $('review-url').value },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || 'Could not save.');
+        note.textContent = 'Saved ✓'; note.style.color = 'var(--green)';
+      } catch (e) {
+        if (!(e instanceof AuthExpired)) { note.textContent = 'Could not save: ' + e.message; note.style.color = 'var(--red)'; }
+      }
+    });
+    // FB2 correction (B-M6): timezone save — same PATCH settings route
+    // as loyalty/review above; the server validates the IANA zone.
+    $('tz-save').addEventListener('click', async () => {
+      const note = $('tz-note');
+      try {
+        const res = await request(`/api/locations/${encodeURIComponent(loc0.id)}`, {
+          method: 'PATCH',
+          body: { timezone: $('tz-select').value },
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || 'Could not save.');
