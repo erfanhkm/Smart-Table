@@ -21,6 +21,11 @@
 // Run: npx tsx scripts/reconcile.ts  (cron: every 15 min in production)
 import { forUpdate, query, withTx, withAdvisoryLock } from '../db.js';
 import { getCheckPos, TENDER_BLIND_POS } from './pos/context.js';
+import { logAudit } from './audit.js';
+// FPA-11 M2: the same PayOrder completion the payments service uses,
+// re-exported from payments.ts (which does not import this module —
+// no cycle), so a reconcile-closed Square check actually settles.
+import { payOrder } from './payments.js';
 import { effectivePlan, ensureBillingAccount, feeFor, recordFee } from './billing.js';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -44,6 +49,41 @@ interface PendingRow {
   reconcile_attempts: number;
   created_at: string;
   last_reconcile_at: string | null;
+}
+
+/**
+ * FPA-11 M2: persist a manual-review outcome durably. The outcome used
+ * to exist only as a console.error line — gone with the log rotation.
+ * Now: an audit_log row (via audit.ts) AND the durable
+ * checks.reconcile_review marker (migration 037) that staff can see
+ * and clear once the POS state is verified by hand.
+ */
+async function markManualReview(p: PendingRow, locationId: string | null | undefined, note: string): Promise<void> {
+  // FB2-C M4: idempotent. The 24h branches return 'pending' and leave
+  // the row PENDING, so the same check reaches this function on every
+  // reconcile pass until a human clears it — the unconditional UPDATE +
+  // audit INSERT grew both by one row per pass (~every 15 min),
+  // burying real audit entries. Now the marker write is conditional on
+  // the value actually changing, and the audit row is written ONLY when
+  // the marker write landed a row.
+  // (The predicate is spelled (IS NULL OR <>) rather than IS DISTINCT
+  // FROM: semantically identical here — $2 is never null — and pg-mem's
+  // parser rejects IS DISTINCT FROM in an UPDATE.)
+  const upd = await query(
+    `UPDATE checks SET reconcile_review = $2 WHERE id = $1 AND (reconcile_review IS NULL OR reconcile_review <> $2) RETURNING id`,
+    [p.check_id, note],
+  ).catch((e) => {
+    console.error(`[reconcile] failed to persist reconcile_review for check ${p.check_id}:`, e);
+    return null;
+  });
+  if (!upd || (upd.rowCount ?? 0) === 0) return; // already marked with this note — no duplicate audit row
+  await logAudit({
+    actorType: 'system',
+    action: 'reconcile_manual_review',
+    locationId: locationId ?? null,
+    target: p.check_id,
+    detail: `${p.idempotency_key}: ${note}`,
+  });
 }
 
 export async function reconcilePendingPayments(): Promise<{ reconciled: number; failed: number; stillPending: number }> {
@@ -133,12 +173,29 @@ async function reconcileRow(p: PendingRow): Promise<'reconciled' | 'failed' | 'p
     const canSeeTenders = !NO_TENDER_ADAPTERS.has(ctx.posType);
 
     // Tender IDs we already recorded for this check — never match these again.
-    const recordedRefs = await query<{ ref: string }>(
-      `SELECT COALESCE(external_payment_ref, square_payment_id, pos_tender_ref) AS ref
-       FROM payments WHERE check_id = $1 AND status IN ('AUTHORIZED','COMPLETED')`,
+    // FPA-11 M3: PENDING rows' refs count too — a stored ref belongs to
+    // the row that recorded it, whatever its status, and must never be
+    // re-attached to a different row by the amount fallback below.
+    // (Migration 037's plain unique index on pos_tender_ref — NULLs
+    // are distinct there, so ref-less rows never conflict — is the
+    // DB-level backstop.)
+    // FB2-C L5: collect ALL THREE ref columns per row, not one
+    // COALESCE winner: a row whose pos_tender_ref differs from its
+    // external_payment_ref has BOTH ids live at the POS, and the old
+    // single-ref select left the tender id unregistered — the amount
+    // fallback could then re-attach that tender to another row. (The
+    // schema carries all three columns on payments; verified against
+    // migrations 001/005 + the settle writes in payments.ts. The three
+    // columns are flattened in JS rather than UNIONed in SQL: pg-mem
+    // mis-evaluates UNION inside a derived table.)
+    const recordedRefs = await query<{ external_payment_ref: string | null; square_payment_id: string | null; pos_tender_ref: string | null }>(
+      `SELECT external_payment_ref, square_payment_id, pos_tender_ref
+       FROM payments WHERE check_id = $1`,
       [p.check_id],
     );
-    const recordedSet = new Set(recordedRefs.rows.map((r) => r.ref).filter(Boolean));
+    const recordedSet = new Set(
+      recordedRefs.rows.flatMap((r) => [r.external_payment_ref, r.square_payment_id, r.pos_tender_ref]).filter(Boolean),
+    );
     const freshTenders = detail.tenders.filter((t: PosTender) => !recordedSet.has(t.id));
 
     // 1. EXACT match on the stored POS reference.
@@ -268,20 +325,65 @@ async function reconcileRow(p: PendingRow): Promise<'reconciled' | 'failed' | 'p
       // the PayOrder close-out in the live path; when that path died
       // (why this row was PENDING at all), the Square payment can sit
       // APPROVED while our books say COMPLETED, and the authorization
-      // lapses unpaid days later. Automating the capture/cancel here
-      // is adapter surgery (deferred to the F-10/F1-11 lane); until
-      // then every reconcile-closed Square check, and every Square
-      // authorization left standing for hours, is routed loudly to
-      // manual review so a human verifies the capture in Square.
+      // lapses unpaid days later.
+      // FPA-11 M2: for the reconcile-closed Square case, reconcile now
+      // runs that same PayOrder completion itself (the tenders on the
+      // order demonstrably cover the total — that is why the check
+      // closed), so the check actually settles instead of only being
+      // reported. The PayOrder list unions our recorded payment ids
+      // (FPA-10 M1: AUTHORIZED / COMPLETED rows plus stranded PENDING
+      // rows carrying a tender ref) with the order's OWN tender ids
+      // (FB2-C M3: POS-native tenders have no payments row, and Square
+      // rejects a list that omits them). Only a FAILED PayOrder, and a
+      // Square authorization left
+      // standing for hours on a still-open check, route to manual
+      // review — now persisted durably (audit + checks.reconcile_review),
+      // not just logged.
       if (ctx.posType === 'square' && closed) {
-        console.error(
-          `[reconcile] MANUAL REVIEW ${p.idempotency_key}: reconcile closed Square check ${p.check_id} from tender ${matched.id} ` +
-            'but does not run the PayOrder capture — verify in Square that the payment is COMPLETED, not still APPROVED',
-        );
+        try {
+          const rows = await query<{ pid: string }>(
+            `SELECT DISTINCT COALESCE(square_payment_id, external_payment_ref, pos_tender_ref) AS pid
+             FROM payments WHERE check_id = $1
+               AND (status IN ('AUTHORIZED','COMPLETED')
+                    OR (status = 'PENDING' AND (pos_tender_ref IS NOT NULL OR square_payment_id IS NOT NULL)))
+               AND COALESCE(square_payment_id, external_payment_ref, pos_tender_ref) IS NOT NULL`,
+            [p.check_id],
+          );
+          const ids = rows.rows.map((r) => String(r.pid));
+          if (!ids.includes(matched.id)) ids.push(matched.id);
+          // FB2-C M3 (CONFIRMED High — the FB2-C flip condition): the
+          // DB-derived list alone omits POS-native tenders — a waiter
+          // can tender part of the bill directly in Square, leaving a
+          // tender on the order with NO payments row here, and Square
+          // rejects a PayOrder list that omits an already-tendered
+          // payment (the 2026-10-24 standing law). Union in EVERY
+          // tender id from the order detail this run already fetched.
+          for (const t of detail.tenders) {
+            if (t.id && !ids.includes(t.id)) ids.push(t.id);
+          }
+          await payOrder(ctx.checkRef, ids, `${p.idempotency_key}:payorder`, ctx.token);
+          console.log(`[reconcile] ${p.idempotency_key}: PayOrder close-out completed for Square check ${p.check_id} (${ids.length} tender(s))`);
+        } catch (e) {
+          console.error(
+            `[reconcile] MANUAL REVIEW ${p.idempotency_key}: reconcile closed Square check ${p.check_id} from tender ${matched.id} ` +
+              'but the PayOrder capture failed — verify in Square that the payment is COMPLETED, not still APPROVED:',
+            e,
+          );
+          await markManualReview(
+            p,
+            ctx.locationId,
+            'MANUAL REVIEW: reconcile closed this Square check but the PayOrder capture failed — verify in Square that the payment is COMPLETED, not still APPROVED',
+          );
+        }
       } else if (ctx.posType === 'square' && ageH > 6) {
         console.error(
           `[reconcile] MANUAL REVIEW ${p.idempotency_key}: Square payment settled as AUTHORIZED ${ageH.toFixed(1)}h after the charge ` +
             'with the check still open — verify it completes (PayOrder) before the authorization lapses',
+        );
+        await markManualReview(
+          p,
+          ctx.locationId,
+          `MANUAL REVIEW: Square payment settled as AUTHORIZED ${ageH.toFixed(1)}h after the charge with the check still open — verify it completes (PayOrder) before the authorization lapses`,
         );
       }
       return 'reconciled';
@@ -301,6 +403,8 @@ async function reconcileRow(p: PendingRow): Promise<'reconciled' | 'failed' | 'p
         [p.id],
       );
       console.error(`[reconcile] MANUAL REVIEW ${p.idempotency_key}: ${freshTenders.length} unmatched tender(s) after ${ageH.toFixed(1)}h — left PENDING`);
+      // FPA-11 M2: persist the manual-review outcome durably.
+      await markManualReview(p, ctx.locationId, 'MANUAL REVIEW: unmatched POS tenders present after 24h (ambiguous or amount unknown)');
       return 'pending';
     }
 
@@ -320,6 +424,8 @@ async function reconcileRow(p: PendingRow): Promise<'reconciled' | 'failed' | 'p
         [p.id],
       );
       console.error(`[reconcile] MANUAL REVIEW ${p.idempotency_key}: POS detail inconsistent (remaining ${detail.remainingCents} < total ${detail.totalCents}, zero tenders listed) after ${ageH.toFixed(1)}h — left PENDING`);
+      // FPA-11 M2: persist the manual-review outcome durably.
+      await markManualReview(p, ctx.locationId, 'MANUAL REVIEW: POS detail inconsistent after 24h (remaining < total but no tenders listed)');
       return 'pending';
     }
 
@@ -351,6 +457,8 @@ async function reconcileRow(p: PendingRow): Promise<'reconciled' | 'failed' | 'p
         [p.id],
       );
       console.error(`[reconcile] MANUAL REVIEW ${p.idempotency_key}: stored tender ref ${p.pos_tender_ref} not in POS detail after ${ageH.toFixed(1)}h — left PENDING`);
+      // FPA-11 M2: persist the manual-review outcome durably.
+      await markManualReview(p, ctx.locationId, 'MANUAL REVIEW: stored POS tender ref not present in check detail after 24h');
       return 'pending';
     }
 

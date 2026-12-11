@@ -20,7 +20,8 @@
 // EXTERNAL (cash / outside rails) goes through adapter.recordExternalPayment()
 // for every POS and is reachable from the staff-only endpoint.
 import { randomUUID } from 'node:crypto';
-import { forUpdate, query, withTx } from '../db.js';
+import { Pool } from 'pg';
+import { forUpdate, query, withTx, type QueryResult } from '../db.js';
 import {
   createPayment, orderRemaining, payOrder, retrieveOrder, SquareError, squareErrorCode,
 } from '../square.js';
@@ -77,7 +78,17 @@ export interface PayCheckResult {
   currency: string;
   /** true when this response is the stored result of an earlier request with the same idempotency_key (nothing was charged now). */
   replayed: boolean;
+  /** FPA-10 M2: true when the charge LANDED at the POS but the settle
+   * bookkeeping failed afterwards — the payment id is still returned
+   * (standing law: never throw after a charge has landed) and the row
+   * stays PENDING with its tender ref for reconcile to finish. */
+  needsReconciliation?: boolean;
 }
+
+// FPA-11 M2: reconcile.ts imports the SAME PayOrder completion the live
+// path uses, via this re-export. payments.ts does not import
+// reconcile.ts, so there is no import cycle.
+export { payOrder };
 
 interface PaymentRow {
   id: string;
@@ -95,6 +106,54 @@ interface PaymentRow {
   pos_tender_ref: string | null;
   /** F1-2: set in autocommit immediately BEFORE the POS charge call. */
   charge_started_at: string | null;
+}
+
+// FPA-10 M3: dedicated durable-write pool. markChargeStarted /
+// persistDurable issue autocommit writes while the main transaction
+// holds a connection from the single global pool (max 10 in db.ts) —
+// two connections per in-flight payment saturated that pool, which is
+// exactly when the F1-2 crash-window marker went missing (C3-1-3).
+// These writes get their OWN small pool (max 2, same connection string
+// and session timeouts as db.ts builds its pool with) so they never
+// compete with transaction connections. Under pg-mem there is no real
+// server to pool against, so fall back to db.ts's query() (tests).
+let durablePool: Pool | null = null;
+function getDurablePool(): Pool {
+  if (!durablePool) {
+    durablePool = new Pool({
+      connectionString: config.databaseUrl,
+      max: 2,
+      connectionTimeoutMillis: 5_000,
+      idleTimeoutMillis: 30_000,
+      options: '-c statement_timeout=15000 -c lock_timeout=10000 -c idle_in_transaction_session_timeout=60000',
+    });
+    durablePool.on('error', (err) => {
+      console.error('[payments] idle durable-pool client error (client discarded):', err);
+    });
+  }
+  return durablePool;
+}
+
+// FB2-C M5: pool-factory injection seam for tests. The old FPA-10 M3
+// proof was a source-text pin (the D1 disease) because the durable pool
+// was constructed privately here and, under pg-mem, never used at all.
+// Tests can now inject a recording pool and PROVE behaviourally that
+// the durable writes route through it. Production code never calls
+// this; passing null restores the default behaviour.
+let durablePoolOverride: Pool | null = null;
+export function __setDurablePoolForTests(pool: Pool | null): void {
+  durablePoolOverride = pool;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function durableQuery<T = any>(text: string, params?: unknown[]): Promise<QueryResult<T>> {
+  if (durablePoolOverride) {
+    const res = await durablePoolOverride.query(text, params as unknown[]);
+    return { rows: res.rows as T[], rowCount: res.rowCount ?? 0 };
+  }
+  if (config.usePgMem) return query<T>(text, params);
+  const res = await getDurablePool().query(text, params as unknown[]);
+  return { rows: res.rows as T[], rowCount: res.rowCount ?? 0 };
 }
 
 const TIP_MSG = 'tip_cents must be an integer between 0 and the amount being paid';
@@ -360,6 +419,13 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
 
   // Set once the POS has accepted the charge; after that a failure must never be recorded as "FAILED".
   let chargeCreated = false;
+  // FPA-10 M2: the landed charge's coordinates, hoisted out of the
+  // transaction closure so the catch block can RETURN them (standing
+  // law: never throw after a charge has landed — log and return the
+  // payment id) instead of answering 409 payment_needs_reconciliation.
+  let landedPaymentId: string | null = null;
+  let landedRemainingCents = 0;
+  let landedCurrency = '';
 
   try {
     return await withTx(async (client): Promise<PayCheckResult> => {
@@ -379,8 +445,14 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
       let remaining: number;
       let currency: string;
       let posTotalCents = 0;
+      // FB2-C M3: the retrieved Square order is kept in scope for the
+      // whole transaction — the completion tail unions its tenders into
+      // the PayOrder list (POS-native tenders have no payments row).
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let squareOrder: any;
       if (posType === 'square') {
         const { order } = await retrieveOrder(nativeRef, token);
+        squareOrder = order;
         remaining = orderRemaining(order);
         currency = order?.total_money?.currency;
       } else {
@@ -540,7 +612,9 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
         // persisted, the charge must not happen: refuse with a
         // retryable 503 before any POS call.
         try {
-          await query(
+          // FPA-10 M3: through the dedicated durable-write pool, not
+          // the global pool the open transaction is drawing from.
+          await durableQuery(
             `UPDATE payments SET charge_started_at = COALESCE(charge_started_at, now()),
                amount_cents = $2, tip_cents = $3
              WHERE idempotency_key = $1 AND status = 'PENDING'`,
@@ -577,6 +651,7 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
         // these values, exactly as if the charge had just returned.
         chargeCreated = true; // money exists at the POS; a failure from here must never mark the row FAILED
         externalPaymentId = curRow.pos_tender_ref!;
+        landedPaymentId = externalPaymentId; // FPA-10 M2
         // `remaining` already excludes this charge: live tenders reflect
         // it on tender-capable POS, and the F1-1 cap counts PENDING rows
         // carrying a tender ref on tender-blind ones.
@@ -585,12 +660,18 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
         // authorization no longer reads as "the full total still due"
         // and strands the check at AUTHORIZED forever.
         newRemaining = remaining;
+        landedRemainingCents = Math.max(0, newRemaining); // FPA-10 M2
+        landedCurrency = resultCurrency; // FPA-10 M2
         // Commission fee, if the first attempt died before recording it
         // (card only — external recordings never carry a fee; mirrors
         // reconcile F-7; an existing fee row makes this a no-op).
         if (input.source.kind === 'card' && ctx.locationId) {
           try {
-            const priorFee = await query<{ n: number }>(
+            // FB2-C M5: this read runs INSIDE the withTx closure — it
+            // goes through the transaction client, not the global pool
+            // (a second pooled connection per in-flight payment was the
+            // starvation shape FPA-10 M3 set out to remove).
+            const priorFee = await client.query<{ n: number }>(
               `SELECT COUNT(*)::int AS n FROM fee_ledger WHERE payment_row_id = $1 AND method IN ('square_app_fee','accrued')`,
               [reservation.id],
             );
@@ -599,15 +680,22 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
               if (effectivePlan(acct) === 'commission') {
                 const fee = feeFor(curRow.amount_cents + curRow.tip_cents, acct.commission_bps);
                 if (fee > 0) {
-                  await recordFee({
-                    locationId: ctx.locationId,
-                    paymentRowId: reservation.id,
-                    posPaymentRef: externalPaymentId,
-                    chargeCents: curRow.amount_cents + curRow.tip_cents,
-                    feeCents: fee,
-                    currency,
-                    method: posType === 'square' ? 'square_app_fee' : 'accrued',
-                  });
+                  // FB2-C M5: the fee write itself stays AUTOCOMMIT (it
+                  // must survive a rollback of this transaction — the
+                  // charge it belongs to already landed), but it now
+                  // draws from the durable pool via persistDurable +
+                  // recordFee's executor, not the global pool.
+                  await persistDurable('resume fee recording', () =>
+                    recordFee({
+                      locationId: ctx.locationId,
+                      paymentRowId: reservation.id,
+                      posPaymentRef: externalPaymentId,
+                      chargeCents: curRow.amount_cents + curRow.tip_cents,
+                      feeCents: fee,
+                      currency,
+                      method: posType === 'square' ? 'square_app_fee' : 'accrued',
+                    }, durableQuery),
+                  );
                 }
               }
             }
@@ -624,14 +712,41 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
         // thrown (the money exists; the tail still finalizes our rows).
         if (posType === 'square' && input.source.kind === 'card' && remaining <= 0) {
           try {
-            const rows = await query<{ pid: string }>(
+            // FB2-C M5: through the transaction client (this runs
+            // inside withTx), not a second global-pool connection.
+            const rows = await client.query<{ pid: string }>(
+              // FPA-10 M1: PayOrder lists are built from the order's own
+              // tenders (standing law) — a stranded PENDING row carrying
+              // a POS tender ref IS a tender at Square even though our
+              // row never finalized, and a list that omits an
+              // already-tendered payment is rejected by Square. Include
+              // those PENDING rows alongside AUTHORIZED/COMPLETED.
               `SELECT DISTINCT COALESCE(square_payment_id, external_payment_ref, pos_tender_ref) AS pid
-               FROM payments WHERE check_id = $1 AND status IN ('AUTHORIZED','COMPLETED')
+               FROM payments WHERE check_id = $1
+                 AND (status IN ('AUTHORIZED','COMPLETED')
+                      OR (status = 'PENDING' AND (pos_tender_ref IS NOT NULL OR square_payment_id IS NOT NULL)))
                  AND COALESCE(square_payment_id, external_payment_ref, pos_tender_ref) IS NOT NULL`,
               [checkId],
             );
             const ids = rows.rows.map((r) => String(r.pid));
             if (!ids.includes(externalPaymentId)) ids.push(externalPaymentId);
+            // FB2-C M3 (CONFIRMED High — the FB2-C flip condition):
+            // the DB-derived list omits POS-native tenders (a waiter
+            // tendering part of the bill directly in Square leaves no
+            // payments row). Union in the order's OWN tenders, exactly
+            // like the Square adapter's tenderPaymentIds does for the
+            // live charge path. A failed read-back keeps the DB list
+            // (the pre-FB2-C behaviour) rather than stranding the
+            // close-out entirely.
+            try {
+              const { order: freshOrder } = await retrieveOrder(nativeRef, token);
+              for (const t of (freshOrder?.tenders ?? []) as Array<{ payment_id?: unknown; id?: unknown }>) {
+                const pid = String(t?.payment_id ?? t?.id ?? '');
+                if (pid && !ids.includes(pid)) ids.push(pid);
+              }
+            } catch (readErr) {
+              console.error(`[payments] resume close-out: order read-back for the tender union failed (check ${nativeRef}); using the DB-derived list:`, readErr);
+            }
             await payOrder(nativeRef, ids, `${key}:payorder`, token);
           } catch (e) {
             console.error(`[payments] resume close-out PayOrder failed (check ${nativeRef}, key ${key}); needs reconcile:`, e);
@@ -692,6 +807,10 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
         // can never auto-complete on an unknown balance.
         newRemaining = res.remainingCents ?? remaining;
         resultCurrency = res.currency || currency;
+        // FPA-10 M2: capture the landed charge for the catch block.
+        landedPaymentId = externalPaymentId;
+        landedRemainingCents = Math.max(0, newRemaining);
+        landedCurrency = resultCurrency;
         if (feeCents > 0 && ctx.locationId) {
           // Autocommit on purpose (same reasoning as the H5 tender-ref write
           // below): Square may already have taken this fee, so the ledger
@@ -708,12 +827,13 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
               feeCents,
               currency: resultCurrency,
               method: posType === 'square' && res.feeCollected ? 'square_app_fee' : 'accrued',
-            }),
+            }, durableQuery),
           );
         }
         // H5 fix: persist the POS reference outside the transaction (see above).
+        // FPA-10 M3: via persistDurable on the dedicated durable pool.
         await persistDurable('failed to persist pos_tender_ref', () =>
-          query(
+          durableQuery(
             `UPDATE payments SET pos_tender_ref = $2, amount_cents = $3, tip_cents = $4
              WHERE idempotency_key = $1 AND status = 'PENDING'`,
             [key, res.paymentId, amount, tipCents],
@@ -743,9 +863,14 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
         // orderRemaining), so this subtraction starts from a figure that
         // already reflects earlier authorizations.
         newRemaining = remaining - amount;
+        // FPA-10 M2: capture the landed charge for the catch block.
+        landedPaymentId = externalPaymentId;
+        landedRemainingCents = Math.max(0, newRemaining);
+        landedCurrency = resultCurrency;
         // H5 fix: persist the POS reference outside the transaction (see above).
+        // FPA-10 M3: via persistDurable on the dedicated durable pool.
         await persistDurable('failed to persist pos_tender_ref', () =>
-          query(
+          durableQuery(
             `UPDATE payments SET pos_tender_ref = $2, amount_cents = $3, tip_cents = $4
              WHERE idempotency_key = $1 AND status = 'PENDING'`,
             [key, payment.id, amount, tipCents],
@@ -769,10 +894,15 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
         // can never auto-complete on an unknown balance.
         newRemaining = res.remainingCents ?? remaining;
         resultCurrency = res.currency || currency;
+        // FPA-10 M2: capture the landed charge for the catch block.
+        landedPaymentId = externalPaymentId;
+        landedRemainingCents = Math.max(0, newRemaining);
+        landedCurrency = resultCurrency;
         // H5 parity with the card/Square branches: persist the POS ref
         // outside the transaction so a rollback leaves the row reconcilable.
+        // FPA-10 M3: via persistDurable on the dedicated durable pool.
         await persistDurable('failed to persist pos_tender_ref', () =>
-          query(
+          durableQuery(
             `UPDATE payments SET pos_tender_ref = $2, amount_cents = $3, tip_cents = $4
              WHERE idempotency_key = $1 AND status = 'PENDING'`,
             [key, res.paymentId, amount, tipCents],
@@ -797,11 +927,29 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
         // adapter.chargeCard, and other adapters close inside
         // recordExternalPayment/chargeCard.
         if (posType === 'square' && input.source.kind === 'external') {
+          // FPA-10 M1: build the list from the order's own tenders
+          // (standing law) — stranded PENDING rows carrying a POS
+          // tender ref are tenders at Square too, and omitting an
+          // already-tendered payment makes Square reject PayOrder.
+          // FB2-C M3: the rows below are only OUR ids — the union with
+          // the order's own tenders happens right after the query.
           const rows = await client.query(
-            `SELECT square_payment_id FROM payments WHERE check_id=$1 AND status='AUTHORIZED' AND square_payment_id IS NOT NULL`,
+            `SELECT DISTINCT COALESCE(square_payment_id, external_payment_ref, pos_tender_ref) AS pid
+             FROM payments WHERE check_id=$1
+               AND (status IN ('AUTHORIZED','COMPLETED')
+                    OR (status = 'PENDING' AND (pos_tender_ref IS NOT NULL OR square_payment_id IS NOT NULL)))
+               AND COALESCE(square_payment_id, external_payment_ref, pos_tender_ref) IS NOT NULL`,
             [check.id],
           );
-          const ids: string[] = rows.rows.map((r) => r.square_payment_id);
+          const ids: string[] = rows.rows.map((r) => String(r.pid));
+          // FB2-C M3 (CONFIRMED High): union in the order's OWN tenders
+          // (already retrieved at the top of this transaction) — a
+          // POS-native tender has no payments row, and Square rejects a
+          // PayOrder list that omits an already-tendered payment.
+          for (const t of (squareOrder?.tenders ?? []) as Array<{ payment_id?: unknown; id?: unknown }>) {
+            const pid = String(t?.payment_id ?? t?.id ?? '');
+            if (pid && !ids.includes(pid)) ids.push(pid);
+          }
           await payOrder(nativeRef, ids, `${key}:payorder`, token);
         }
         await client.query(`UPDATE payments SET status='COMPLETED' WHERE check_id=$1 AND status='AUTHORIZED'`, [check.id]);
@@ -841,6 +989,23 @@ export async function payCheck(input: PayCheckInput): Promise<PayCheckResult> {
       // The POS accepted money but our DB work rolled back. Leave the row PENDING
       // (retry with the same key resumes safely) and surface it loudly; a reconciliation job must pick these up.
       console.error(`[payments] RECONCILE: POS payment created but bill not closed (check ${nativeRef}, key ${key}):`, e);
+      // FPA-10 M2 (standing law, verbatim): "never throw after a charge
+      // has landed — log and return the payment id". The row stays
+      // PENDING with its tender ref persisted (H5 write above), so
+      // reconcile / a same-key retry finishes the settle without ever
+      // re-charging; needsReconciliation flags that state to callers.
+      // The 409 survives only for the should-never-happen case where
+      // the charge landed but we captured no payment id at all.
+      if (landedPaymentId) {
+        return {
+          paymentId: landedPaymentId,
+          remainingCents: landedRemainingCents,
+          checkState: 'OPEN',
+          currency: landedCurrency,
+          replayed: false,
+          needsReconciliation: true,
+        };
+      }
       throw httpError(
         409,
         'the payment was taken but the bill could not be closed; ask staff to check the table',

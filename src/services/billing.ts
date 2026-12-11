@@ -136,9 +136,11 @@ function squareStatusOf(e: unknown): number | null {
  * missing platform customer (404), or a Square-side 5xx. Classifying a
  * 401/403/404 as a card refusal released the batch AND climbed the
  * location's decline backoff, so collection stayed delayed for days
- * after the platform issue was fixed. Platform-side failures are
- * "unknown outcome": the batch stays in 'charging' for the resolver /
- * manual review and the backoff counter is never touched.
+ * after the platform issue was fixed. Platform-side failures never
+ * touch the backoff counter. The RELEASE decision lives in
+ * chargeAccruedBatch: only the definitive 401/403/404 release the claim
+ * back to 'accrued' (FPA-08 M3(b)); a 5xx is an unconfirmed outcome and
+ * stays 'charging' for the resolver (FB2 correction, B-H1).
  */
 function isPlatformSideFailure(e: unknown): boolean {
   const status = squareStatusOf(e);
@@ -200,10 +202,10 @@ export async function ensureBillingAccount(locationId: string): Promise<BillingA
  * lives on locations (it gates device pairing + receipt printing) and its
  * default price/commission pair is applied to the billing account, so the
  * NEXT subscription creation / commission charge uses the tier's numbers.
- * A Square subscription that is already live keeps the plan variation it
- * was created with (Square prices a subscription at creation) — the new
- * price takes over when the subscription is next created, e.g. after a
- * plan switch away and back. Plan (commission/subscription) is untouched.
+ * FPA-08 M2 (supersedes the old behaviour): a Square subscription that
+ * is already live is re-priced onto the new tier's plan variation (see
+ * swapLiveSubscriptionVariation) instead of keeping its creation-time
+ * variation. Plan (commission/subscription) is untouched.
  * v0.10.1 (C3-2-4): re-selecting the current tier is a no-op, and a tier
  * change preserves a customized price/commission pair unless the caller
  * passes resetPricing — only accounts still ON their old tier's defaults
@@ -259,6 +261,15 @@ export async function setLocationTier(
         );
       }
     });
+    // FPA-08 M2: a LIVE Square subscription must follow the tier — swap
+    // its plan variation to the new tier's variation instead of leaving
+    // it billing the old tier's price until some future re-creation.
+    // No-subscription locations take the unchanged path above (the new
+    // price simply applies at the next subscription creation).
+    const updated = await ensureBillingAccount(locationId);
+    if (updated.square_subscription_id) {
+      await swapLiveSubscriptionVariation(updated, tier);
+    }
     return getBillingState(locationId);
   });
 }
@@ -339,7 +350,12 @@ export function effectivePlan(acct: BillingAccount): BillingPlan {
   // No Square evidence either way (no status, no period — a plan flag set
   // before any sync): respect the owner's chosen plan; the scheduled sync
   // fills the fields in and the rules above take over from there.
-  if (status === '' && paidThrough === null) return 'subscription';
+  // FPA-08 M1: this shortcut applies ONLY when the row actually has a
+  // Square subscription — a subscription-less provisioned row (plan flag
+  // set, no subscription ever created) otherwise read as paid forever
+  // and was never corrected. Without a subscription id it falls through
+  // to the normal computation below (lapse -> commission).
+  if (status === '' && paidThrough === null && acct.square_subscription_id) return 'subscription';
   warnLapsed(acct, status);
   return 'commission';
 }
@@ -402,13 +418,42 @@ export async function syncSubscription(acct: BillingAccount): Promise<BillingAcc
  * ON TOP of its live subscription. Called from the billing timer.
  */
 export async function syncAllSubscriptions(): Promise<{ synced: number }> {
+  // FB2-B round 4 (R3-L2): orphan records self-clear once the orphaned
+  // subscription reads CANCELED/DEACTIVATED in Square. A cleanup failure
+  // keeps the records and must not break the sync itself.
+  await clearResolvedOrphans().catch((e) =>
+    console.error('[billing] orphan record cleanup failed (records kept):', e),
+  );
+  // FPA-08 M1: also pick up provisioned rows claiming 'subscription' with
+  // NO Square subscription id — the old selection (rows WITH an id only)
+  // never visited them, so their stored plan was never corrected even
+  // though effectivePlan now computes them as lapsed/commission.
   const r = await query<BillingAccount>(
-    `SELECT * FROM billing_accounts WHERE square_subscription_id IS NOT NULL`,
+    `SELECT * FROM billing_accounts
+     WHERE square_subscription_id IS NOT NULL
+        OR (plan = 'subscription' AND square_subscription_id IS NULL)`,
   );
   let synced = 0;
   for (const rawAcct of r.rows) {
     const acct = normalizeAccount(rawAcct);
     try {
+      if (!acct.square_subscription_id) {
+        // No subscription to sync against Square: correct the stored
+        // plan to the computed one when they disagree.
+        const computed = effectivePlan(acct);
+        if (acct.plan === 'subscription' && computed !== 'subscription') {
+          const fixed = await query(
+            `UPDATE billing_accounts SET plan = $2, pending_plan = NULL, updated_at = now()
+             WHERE location_id = $1 AND plan = 'subscription' AND square_subscription_id IS NULL`,
+            [acct.location_id, computed],
+          );
+          if (fixed.rows.length > 0 || fixed.rowCount) synced += 1;
+          console.warn(
+            `[billing] FPA-08 M1: corrected subscription-less location ${acct.location_id} stored plan 'subscription' -> '${computed}' (no Square subscription id)`,
+          );
+        }
+        continue;
+      }
       // C3-2 Low: a sync that failed (Square unreachable) or found no
       // subscription returns the input row unchanged and used to be
       // counted as synced anyway — the count now only advances when
@@ -416,6 +461,45 @@ export async function syncAllSubscriptions(): Promise<{ synced: number }> {
       // object comes back from its guarded UPDATE).
       const out = await syncSubscription(acct);
       if (out !== acct) synced += 1;
+      // FB2-B round 3 (R2-M1) introduced variation-drift repair here:
+      // a swap aborted by an unreadable read (B-M1) — or a create that
+      // threw AFTER setLocationTier had committed the tier — stranded
+      // the location on the wrong price indefinitely (re-selecting the
+      // tier is a documented no-op; switchPlan re-runs the swap only on
+      // a manual call). Round 3 repaired EVERY drifted subscription on
+      // every sync; round 4 (R3-H1) gates that blast radius: a swap
+      // charges a fresh full period and forfeits the old remainder, so
+      // unattended repair now runs ONLY for locations carrying a
+      // pending-swap marker — written by the swap itself at exactly
+      // the two failure points above (read abort / create failure).
+      // Unmarked drift (legacy keying, a price customized outside a
+      // swap) is left exactly as the founder left it. The swap
+      // re-reads the live subscription under the billing lock, no-ops
+      // (clearing the marker) when the variation already matches, and
+      // keeps the marker when it aborts again.
+      // Only for locations that intend to STAY on subscription — a
+      // pending switch to commission keeps its live subscription
+      // untouched until the paid period ends.
+      if (out.square_subscription_id && out.plan === 'subscription' && !out.pending_plan) {
+        const marker = await getPendingSwap(out.location_id);
+        if (marker) {
+          try {
+            const swapped = await withBillingLock(out.location_id, async () =>
+              swapLiveSubscriptionVariation(
+                await ensureBillingAccount(out.location_id),
+                await getLocationTier(out.location_id),
+                { syncRepair: true },
+              ),
+            );
+            if (swapped) synced += 1;
+          } catch (e) {
+            // A lock conflict means an owner/admin change is in flight
+            // for this location and owns its variation state; any other
+            // failure is logged and the marker keeps the retry armed.
+            console.error(`[billing] marked variation-swap retry skipped/failed for location ${out.location_id}:`, e);
+          }
+        }
+      }
     } catch (e) {
       console.error(`[billing] scheduled subscription sync failed for location ${acct.location_id}:`, e);
     }
@@ -473,20 +557,27 @@ export async function getBillingState(locationId: string): Promise<BillingState>
 }
 
 /** Record a commission fee for a completed guest card payment. */
-export async function recordFee(input: {
-  locationId: string;
-  paymentRowId: string | null;
-  posPaymentRef: string | null;
-  chargeCents: number;
-  feeCents: number;
-  currency: string;
-  method: 'square_app_fee' | 'accrued';
-}): Promise<void> {
+export async function recordFee(
+  input: {
+    locationId: string;
+    paymentRowId: string | null;
+    posPaymentRef: string | null;
+    chargeCents: number;
+    feeCents: number;
+    currency: string;
+    method: 'square_app_fee' | 'accrued';
+  },
+  // FB2-C M5: optional query executor. Callers running inside payCheck's
+  // transaction pass payments.ts's durableQuery so this autocommit write
+  // draws from the dedicated durable pool instead of competing with the
+  // transaction's own pool; everyone else keeps the default db query.
+  exec: typeof query = query,
+): Promise<void> {
   if (input.feeCents <= 0) return;
   // ON CONFLICT DO NOTHING + the partial unique index from migration 017
   // (E-9): one original fee per payment per method, even if a completion
   // path runs twice (webhook + poll, reconcile + live path).
-  await query(
+  await exec(
     `INSERT INTO fee_ledger(id, location_id, payment_row_id, pos_payment_ref, charge_cents, fee_cents, currency, method, status)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`,
     [
@@ -609,6 +700,355 @@ async function ensurePlanVariation(priceCents: number, currency: string, tier: L
   return stored.rows[0]?.value ?? variationId;
 }
 
+// ---- FB2-B round 4 (R3-H1): pending-swap markers -------------------------
+// Round 3's drift repair ran the variation swap UNATTENDED for every
+// subscription whose live variation differed from the desired one —
+// but a swap charges a fresh full period and forfeits the old one's
+// remainder (the accepted FPA-08 M2 consequence, approved for EXPLICIT
+// founder tier changes). A legacy or price-customized subscription
+// whose variation merely differs would have been re-subscribed and
+// double-billed for nothing on the first sync after deploy. The repair
+// is now licensed per-location by a marker written ONLY where a swap
+// demonstrably failed to complete: (a) the swap aborted because the
+// current subscription was unreadable, or (b) the replacement create
+// threw after the caller had already committed the tier. The scheduled
+// sync retries marked locations only; a successful (or already
+// matching) swap clears the marker.
+interface PendingSwapMarker {
+  desired_variation_id: string;
+  tier: LocationTier;
+  reason: 'read_abort' | 'create_failed';
+  marked_at: string;
+}
+
+const pendingSwapKey = (locationId: string): string => `pending_swap:${locationId}`;
+
+async function markPendingSwap(
+  locationId: string,
+  desiredVariationId: string,
+  tier: LocationTier,
+  reason: PendingSwapMarker['reason'],
+): Promise<void> {
+  const marker: PendingSwapMarker = {
+    desired_variation_id: desiredVariationId,
+    tier,
+    reason,
+    marked_at: new Date().toISOString(),
+  };
+  await query(
+    `INSERT INTO billing_settings(key, value) VALUES ($1, $2)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    [pendingSwapKey(locationId), JSON.stringify(marker)],
+  ).catch((e) => console.error(
+    `[billing] FPA-08 M2: could not record the pending-swap marker for location ${locationId}:`, e,
+  ));
+}
+
+async function getPendingSwap(locationId: string): Promise<PendingSwapMarker | null> {
+  const r = await query<{ value: string }>(
+    `SELECT value FROM billing_settings WHERE key = $1`,
+    [pendingSwapKey(locationId)],
+  );
+  if (r.rows.length === 0) return null;
+  try {
+    return JSON.parse(r.rows[0].value) as PendingSwapMarker;
+  } catch {
+    // A corrupt marker still marks: existence is what licenses the
+    // repair; the swap itself recomputes the desired variation.
+    return { desired_variation_id: '', tier: 'base', reason: 'read_abort', marked_at: '' };
+  }
+}
+
+async function clearPendingSwap(locationId: string): Promise<void> {
+  await query(`DELETE FROM billing_settings WHERE key = $1`, [pendingSwapKey(locationId)])
+    .catch((e) => console.error(
+      `[billing] FPA-08 M2: could not clear the pending-swap marker for location ${locationId}:`, e,
+    ));
+}
+
+/**
+ * FB2-B round 4 (R3-L2): orphan records self-clear. The round-3 health
+ * surfacing left a record in place forever — after the founder cancels
+ * the orphan in Square it kept listing. On each scheduled sync, an
+ * orphan whose subscription now reads CANCELED/DEACTIVATED is provably
+ * no longer billing, so its record is deleted. An unreadable orphan is
+ * kept (the same conservative rule that records an orphan on a failed
+ * re-read in oldSubscriptionAlreadyCanceled).
+ */
+async function clearResolvedOrphans(): Promise<void> {
+  const r = await query<{ key: string }>(
+    `SELECT key FROM billing_settings WHERE key LIKE 'orphaned_subscription:%'`,
+  );
+  for (const row of r.rows) {
+    const orphanId = row.key.slice('orphaned_subscription:'.length);
+    const sub = await retrievePlatformSubscription(orphanId).catch(() => null);
+    if (!sub) continue;
+    const status = String(sub.status ?? '').toUpperCase();
+    if (status === 'CANCELED' || status === 'DEACTIVATED') {
+      await query(`DELETE FROM billing_settings WHERE key = $1`, [row.key]);
+      console.log(
+        `[billing] FPA-08 M2: orphaned subscription ${orphanId} now reads ${status} in Square — orphan record cleared`,
+      );
+    }
+  }
+}
+
+/**
+ * FB2-B round 3 (R2-L2): did a failed cancel actually fail because the
+ * subscription was already canceled? Square answers that shape with a
+ * 400 whose error detail says so; belt-and-braces, re-read the
+ * subscription — a CANCELED/DEACTIVATED status (or a canceled_date)
+ * proves the old subscription is not billing, whatever the cancel call
+ * reported. Only then is a failed cancel NOT an orphan.
+ */
+async function oldSubscriptionAlreadyCanceled(subscriptionId: string, cancelError: unknown): Promise<boolean> {
+  const errs = (cancelError as { errors?: unknown })?.errors;
+  if (Array.isArray(errs)) {
+    for (const err of errs) {
+      const detail = (err as { detail?: unknown })?.detail;
+      if (typeof detail === 'string' && /already (canceled|cancelled)/i.test(detail)) return true;
+    }
+  }
+  const sub = await retrievePlatformSubscription(subscriptionId).catch(() => null);
+  if (!sub) return false;
+  const status = String(sub.status ?? '').toUpperCase();
+  return status === 'CANCELED' || status === 'DEACTIVATED' || !!sub.canceled_date;
+}
+
+/**
+ * FB2-A round 5 (A-R4 M1): the paid tombstone must survive a
+ * cancel-and-replace. The swap used to store the replacement's
+ * charged_through_date verbatim — NULL whenever Square created the
+ * replacement invoice-first and had not reported a charged period yet —
+ * wiping the stored record that the current period was already PAID.
+ * That stored paid-through is the tombstone: it is the only evidence
+ * the next sync (and effectivePlan's lapse rules, and the re-subscribe
+ * paid-window refusal) has that the period must not be claimed again.
+ * With it gone, the fold in syncSubscription keeps NULL over NULL and
+ * the already-paid window can be claimed a second time. The
+ * replacement is created BECAUSE the old subscription was live and
+ * paid, and it charges a fresh period on top (the accepted FPA-08 M2
+ * overlap), so the true paid-through after a swap is never EARLIER
+ * than the old one: carry the tombstone across to the replacement —
+ * the replacement's own date wins only when it is later.
+ *
+ * FB2-A round 6 (A-R5 I1/I3): the swap's own closing write no longer
+ * uses this helper — it enforces the same max() IN SQL (a guarded
+ * UPDATE against the value stored at write time), because this
+ * in-memory max() is only as fresh as the caller's snapshot. This
+ * helper remains for the search-before-create ADOPTION write in
+ * switchPlanLocked, which the round-5 verdict (I3) routed through it:
+ * when the adopted subscription replaces a DIFFERENT stored one (the
+ * crashed-swap shape), the tombstone is carried the same way.
+ *
+ * FB2-A round 7 (A-R6 L3): the adoption computes its candidate with
+ * this helper from a WRITE-TIME re-read of the account row (not the
+ * switchPlanLocked snapshot) and lands it through the swap's guarded
+ * UPDATE, so the SQL guard re-checks the max() against the value
+ * stored at the moment of the write itself.
+ */
+function swapPaidThrough(replacementChargedThrough: unknown, previousPaidThrough: string | null): string | null {
+  const next = toYmd(replacementChargedThrough);
+  const prev = toYmd(previousPaidThrough);
+  if (next === null) return prev;
+  if (prev === null) return next;
+  return next >= prev ? next : prev;
+}
+
+/**
+ * FPA-08 M2: re-price a LIVE Square subscription to the account's current
+ * price/tier variation. Square prices a subscription at creation, so a
+ * tier change used to leave the live subscription billing the OLD tier's
+ * price indefinitely. There is no plan-variation-swap helper in
+ * square.ts, so this reuses the same Square calls switchPlanLocked uses
+ * to create/cancel subscriptions: ensure the target variation
+ * (ensurePlanVariation), create the replacement subscription on it,
+ * then cancel the old one and point the account row at the replacement.
+ * Create-before-cancel means a failed create leaves the live
+ * subscription untouched. Returns true when a swap happened.
+ */
+async function swapLiveSubscriptionVariation(
+  acct: BillingAccount,
+  tier: LocationTier,
+  opts: { syncRepair?: boolean } = {},
+): Promise<boolean> {
+  if (!acct.square_subscription_id) return false;
+  const subStatus = (acct.subscription_status ?? '').toUpperCase();
+  if (subStatus === 'CANCELED' || subStatus === 'DEACTIVATED') return false;
+  if (!acct.square_customer_id || !acct.square_card_id) {
+    console.error(
+      `[billing] FPA-08 M2: location ${acct.location_id} has a live subscription but no card/customer on file — cannot re-price it to the ${tier} variation`,
+    );
+    return false;
+  }
+  const loc = await platformLocation();
+  const desiredVariationId = await ensurePlanVariation(acct.subscription_price_cents, loc.currency, tier);
+  const current = await retrievePlatformSubscription(acct.square_subscription_id).catch((e) => {
+    console.error(`[billing] FPA-08 M2: could not read subscription ${acct.square_subscription_id} to check its plan variation:`, e);
+    return null;
+  });
+  // FB2 correction (B-M1): an unreadable current subscription ABORTS
+  // the swap. The first cut read a failed retrieve as "variation
+  // unknown → differs → swap", so a Square blip during a plan re-check
+  // created a replacement (charging a fresh full period) and canceled
+  // a subscription that was already on the correct variation. Nothing
+  // is created and nothing is canceled when the live state is unknown.
+  // FB2-B round 4 (R3-H1): the abort records a pending-swap marker —
+  // the marker is what licenses the scheduled sync to retry THIS swap
+  // (and only this swap); unmarked drift is never auto-repaired.
+  if (!current) {
+    await markPendingSwap(acct.location_id, desiredVariationId, tier, 'read_abort');
+    return false;
+  }
+  const currentVariationId = current?.plan_variation_id ? String(current.plan_variation_id) : null;
+  // FB2-B round 3 (R2-L1): a subscription object WITHOUT a plan
+  // variation id yields a null current variation, which "differs" from
+  // every desired variation — the swap would create + cancel on EVERY
+  // call. An unknown variation is as unreadable as a failed read:
+  // abort (and mark, like the failed read above).
+  // (retrievePlatformSubscription returns the raw Square subscription
+  // object; plan_variation_id is its variation field.)
+  if (!currentVariationId) {
+    await markPendingSwap(acct.location_id, desiredVariationId, tier, 'read_abort');
+    return false;
+  }
+  if (currentVariationId === desiredVariationId) {
+    // Already on the desired variation: nothing is pending anymore,
+    // even if an earlier abort left a marker behind.
+    await clearPendingSwap(acct.location_id);
+    return false;
+  }
+  // FB2-B round 4 (R3-L1): the unattended sync repair only touches
+  // ACTIVE subscriptions. The stored-status check above skips only
+  // CANCELED/DEACTIVATED, so a PAUSED or PENDING subscription would
+  // otherwise get an ACTIVE replacement that silently resumes billing.
+  // Explicit founder actions do not pass syncRepair and keep the old
+  // behaviour; a deferred repair keeps its marker for a later sync.
+  if (opts.syncRepair) {
+    const liveStatus = String(current.status ?? '').toUpperCase();
+    if (liveStatus !== 'ACTIVE') {
+      console.log(
+        `[billing] FPA-08 M2: sync repair deferred for location ${acct.location_id} — subscription ${acct.square_subscription_id} reads ${liveStatus || 'unknown'}, not ACTIVE (pending-swap marker kept)`,
+      );
+      return false;
+    }
+  }
+  const oldSubscriptionId = acct.square_subscription_id;
+  // ACCEPTED CONSEQUENCE (FPA-08 M2, QC fold 2026-12-09): the
+  // replacement is created with no start_date, so Square charges a
+  // fresh full period immediately, and canceling the old subscription
+  // below forfeits its already-paid remainder — on a mid-period plan
+  // change the merchant double-pays the overlap days. Accepted for
+  // this batch (no in-place Square swap helper exists) and flagged
+  // to the owner in the Fix Batch 2 build report.
+  // FB2-B round 4 (R3-I2): the create key includes the subscription
+  // being replaced (see square.ts) — an A->B->A tier flip can no
+  // longer replay Square's cached response for the first, canceled
+  // create and resurrect a dead subscription.
+  let sub;
+  try {
+    sub = await createPlatformSubscription({
+      customerId: acct.square_customer_id,
+      planVariationId: desiredVariationId,
+      cardId: acct.square_card_id,
+      locationId: loc.id,
+      replacesSubscriptionId: oldSubscriptionId,
+    });
+  } catch (e) {
+    // FB2-B round 4 (R3-H1): the create threw AFTER the caller (a tier
+    // change) already committed — record the pending-swap marker so
+    // the scheduled sync retries this swap, then surface the failure
+    // to the caller exactly as before.
+    await markPendingSwap(acct.location_id, desiredVariationId, tier, 'create_failed');
+    throw e;
+  }
+  if (!sub?.id) {
+    await markPendingSwap(acct.location_id, desiredVariationId, tier, 'create_failed');
+    throw new Error('Square subscription creation failed during plan-variation swap');
+  }
+  try {
+    await cancelPlatformSubscription(oldSubscriptionId);
+  } catch (e) {
+    // FB2-B round 3 (R2-L2): a cancel that failed because the old
+    // subscription is ALREADY canceled is not an orphan — the goal
+    // state (the old subscription no longer bills) already holds, and
+    // recording it would send the founder chasing a ghost.
+    if (await oldSubscriptionAlreadyCanceled(oldSubscriptionId, e)) {
+      console.log(
+        `[billing] FPA-08 M2: old subscription ${oldSubscriptionId} for location ${acct.location_id} was already canceled — replacement ${String(sub.id)} is the only live subscription, no orphan recorded`,
+      );
+    } else {
+      // The replacement is live and the account row moves to it below;
+      // a failed cancel is loud so the orphaned old subscription can be
+      // canceled manually instead of silently double-billing.
+      console.error(
+        `[billing] FPA-08 M2: replacement subscription ${String(sub.id)} created for location ${acct.location_id} but canceling the old subscription ${oldSubscriptionId} failed — cancel it manually in Square:`,
+        e,
+      );
+      // FB2 correction (B-M2): a log line is not a durable record — the
+      // orphan keeps billing every month, so persist it where the
+      // founder can find and clear it: billing_settings (JSON: both
+      // ids + when), surfaced by GET /api/admin/health.
+      // (raiseServiceAlert cannot carry this: its kinds are table-scoped
+      // floor alerts — low_rating / waiter_repeat / external_refund —
+      // and this orphan has no table.)
+      // FB2-B round 3 (R2-L2): the key carries the ORPHANED
+      // SUBSCRIPTION id, not the location id — a second orphan at the
+      // same location must not overwrite the first one's record.
+      await query(
+        `INSERT INTO billing_settings(key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+        [
+          `orphaned_subscription:${oldSubscriptionId}`,
+          JSON.stringify({
+            orphaned_subscription_id: oldSubscriptionId,
+            replacement_subscription_id: String(sub.id),
+            location_id: acct.location_id,
+            failed_at: new Date().toISOString(),
+          }),
+        ],
+      ).catch((persistErr) => console.error(
+        `[billing] FPA-08 M2: could not persist the orphaned subscription ${oldSubscriptionId} for location ${acct.location_id}:`,
+        persistErr,
+      ));
+    }
+  }
+  await updateAccount(acct.location_id, {
+    plan: 'subscription',
+    pending_plan: null,
+    currency: loc.currency,
+    square_subscription_id: String(sub.id),
+    subscription_status: sub.status ? String(sub.status) : 'ACTIVE',
+  });
+  // FB2-A round 6 (A-R5 I1): the paid-through write is monotonic IN
+  // SQL, not computed from the in-memory acct. The acct snapshot was
+  // read before the create/cancel round-trips above; a concurrent
+  // syncSubscription fold landing in between can advance the stored
+  // paid-through past BOTH the snapshot and the replacement's reported
+  // date, and the round-5 read-modify-write (swapPaidThrough against
+  // the stale snapshot) then regressed it. The guarded UPDATE takes
+  // the max against the value stored at write time: it lands only
+  // when the stored date is NULL or earlier than the replacement's
+  // reported charged-through. A NULL candidate (an invoice-first
+  // replacement that has reported no charged period yet) never
+  // satisfies the guard, so the tombstone the round-5 fix protected
+  // is left standing. (The verdict's GREATEST(...) formulation is
+  // not used verbatim: pg-mem — the test database — implements no
+  // GREATEST function; the guarded UPDATE is the same max()
+  // semantics as a single atomic statement, verified in pg-mem.)
+  await query(
+    `UPDATE billing_accounts SET subscription_paid_through = $2::date, updated_at = now()
+     WHERE location_id = $1 AND (subscription_paid_through IS NULL OR subscription_paid_through < $2::date)`,
+    [acct.location_id, toYmd(sub.charged_through_date)],
+  );
+  console.log(
+    `[billing] FPA-08 M2: location ${acct.location_id} live subscription re-priced to the ${tier} variation (${currentVariationId ?? 'unknown'} -> ${desiredVariationId}); subscription ${oldSubscriptionId} -> ${String(sub.id)}`,
+  );
+  // FB2-B round 4 (R3-H1): the swap completed — nothing is pending.
+  await clearPendingSwap(acct.location_id);
+  return true;
+}
+
 export async function switchPlan(locationId: string, target: BillingPlan): Promise<BillingState> {
   return withBillingLock(locationId, () => switchPlanLocked(locationId, target));
 }
@@ -619,7 +1059,14 @@ async function switchPlanLocked(locationId: string, target: BillingPlan): Promis
   const nowPlan = effectivePlan(acct);
 
   if (target === 'subscription') {
-    if (nowPlan === 'subscription' && !acct.pending_plan) return getBillingState(locationId);
+    if (nowPlan === 'subscription' && !acct.pending_plan) {
+      // FPA-08 M2: do NOT early-return blindly — after a tier change the
+      // live subscription may still sit on the OLD tier's plan
+      // variation. Swap it when its variation differs from the current
+      // tier/price variation; only a matching variation is a true no-op.
+      await swapLiveSubscriptionVariation(acct, await getLocationTier(locationId));
+      return getBillingState(locationId);
+    }
     // A canceled subscription still inside its paid window: re-subscribing
     // now would double-charge the overlap, so make the owner wait it out.
     if (
@@ -661,14 +1108,64 @@ async function switchPlanLocked(locationId: string, target: BillingPlan): Promis
     }
     const liveSub = existingSubs.find((s) => s?.status === 'ACTIVE' || s?.status === 'PAUSED');
     if (liveSub?.id) {
-      await updateAccount(locationId, {
-        plan: 'subscription',
-        pending_plan: null,
-        currency: loc.currency,
-        square_subscription_id: String(liveSub.id),
-        subscription_status: liveSub.status ? String(liveSub.status) : 'ACTIVE',
-        subscription_paid_through: liveSub.charged_through_date ?? null,
-      });
+      // FB2-A round 6 (A-R5 I3): when the adopted subscription REPLACES
+      // a different stored one, its charged-through is routed through
+      // swapPaidThrough, exactly like the swap's own carry. The crash
+      // shape: a variation swap creates the replacement, then dies
+      // before its closing write — the account still points at the old
+      // subscription with its paid tombstone; a later subscribe adopts
+      // the replacement here, and storing its (invoice-first, absent)
+      // charged-through verbatim wiped the tombstone through the very
+      // path the round-5 fix closed. Adopting the SAME subscription
+      // the row already names (the plain lost-response case), or
+      // adopting with no prior subscription stored, keeps the verbatim
+      // store: that subscription's own reported period is
+      // authoritative for itself, and there is no other
+      // subscription's tombstone to carry.
+      //
+      // FB2-A round 7 (A-R6 L3): WHICH case applies is decided from a
+      // WRITE-TIME read, not from the acct snapshot. The snapshot was
+      // loaded (and synced) at the head of this function, BEFORE the
+      // subscription search above; a concurrent writer landing in
+      // between — the scheduled sync's fold is the standing example —
+      // can have re-pointed the row at a different subscription, and
+      // the stale snapshot then misclassifies the adoption both ways:
+      // it carries when the row already names THIS subscription
+      // (storing the max of two subscriptions' periods over this
+      // one's own reported period), and it stores verbatim when the
+      // row has moved on to a different subscription whose tombstone
+      // the verbatim store then wipes. So the stored id and
+      // paid-through are re-read NOW, and the replace case mirrors
+      // the swap (round 6, I1): the field write carries NO date, and
+      // the carry — computed by swapPaidThrough from the write-time
+      // values — lands through the same guarded UPDATE, so even a
+      // value that goes stale between this read and the write can
+      // never regress the stored date.
+      const storedNow = await ensureBillingAccount(locationId);
+      const replacesStored = !!storedNow.square_subscription_id && storedNow.square_subscription_id !== String(liveSub.id);
+      if (replacesStored) {
+        await updateAccount(locationId, {
+          plan: 'subscription',
+          pending_plan: null,
+          currency: loc.currency,
+          square_subscription_id: String(liveSub.id),
+          subscription_status: liveSub.status ? String(liveSub.status) : 'ACTIVE',
+        });
+        await query(
+          `UPDATE billing_accounts SET subscription_paid_through = $2::date, updated_at = now()
+           WHERE location_id = $1 AND (subscription_paid_through IS NULL OR subscription_paid_through < $2::date)`,
+          [locationId, swapPaidThrough(liveSub.charged_through_date, storedNow.subscription_paid_through)],
+        );
+      } else {
+        await updateAccount(locationId, {
+          plan: 'subscription',
+          pending_plan: null,
+          currency: loc.currency,
+          square_subscription_id: String(liveSub.id),
+          subscription_status: liveSub.status ? String(liveSub.status) : 'ACTIVE',
+          subscription_paid_through: liveSub.charged_through_date ?? null,
+        });
+      }
       return getBillingState(locationId);
     }
     let sub;
@@ -678,6 +1175,11 @@ async function switchPlanLocked(locationId: string, target: BillingPlan): Promis
         planVariationId: variationId,
         cardId: acct.square_card_id,
         locationId: loc.id,
+        // FB2-B round 4 (R3-I2): a re-subscribe supersedes the stored
+        // (canceled) subscription — naming it in the create key stops
+        // Square from replaying that canceled subscription's create
+        // response instead of making a fresh subscription.
+        replacesSubscriptionId: acct.square_subscription_id ?? undefined,
       });
     } catch (e) {
       if (e instanceof SquareError) {
@@ -697,6 +1199,9 @@ async function switchPlanLocked(locationId: string, target: BillingPlan): Promis
       subscription_status: sub.status ? String(sub.status) : 'ACTIVE',
       subscription_paid_through: sub.charged_through_date ?? null,
     });
+    // FB2-B round 4 (R3-H1): the location just (re)subscribed at the
+    // current variation through an explicit action — no swap is pending.
+    await clearPendingSwap(locationId);
     return getBillingState(locationId);
   }
 
@@ -815,17 +1320,26 @@ export async function platformCardConfig(): Promise<{ provider: string; publisha
 const MIN_FEE_CHARGE_CENTS = 100;
 
 async function releaseFeeClaim(batchId: string): Promise<void> {
-  await query(
-    `UPDATE fee_ledger SET status = 'accrued', batch_id = NULL, claimed_at = NULL WHERE batch_id = $1 AND status = 'charging'`,
-    [batchId],
-  ).catch(() => undefined);
+  // FPA-08 M3(a): a failed release must never be silently swallowed —
+  // the old .catch(() => undefined) hid exactly the failure that leaves
+  // a batch stranded in 'charging'. Log with batch context and rethrow
+  // so the caller's per-location error handling surfaces it too.
+  try {
+    await query(
+      `UPDATE fee_ledger SET status = 'accrued', batch_id = NULL, claimed_at = NULL WHERE batch_id = $1 AND status = 'charging'`,
+      [batchId],
+    );
+  } catch (e) {
+    console.error(`[billing] FPA-08 M3: releaseFeeClaim FAILED for batch ${batchId} — batch may be stranded in 'charging':`, e);
+    throw e;
+  }
 }
 
 type AccruedChargeOutcome =
   | { kind: 'charged'; cents: number }
   | { kind: 'definitive' } // the restaurant's card refused: released, backoff applies
-  | { kind: 'platform' } // OUR platform failed (401/403/404/5xx): stays 'charging', no backoff
-  | { kind: 'unknown' } // timeout / network: stays 'charging' for the resolver
+  | { kind: 'platform' } // OUR platform definitively refused (401/403/404): claim released to 'accrued' for a later sweep (FPA-08 M3), no backoff
+  | { kind: 'unknown' } // timeout / network / Square 5xx (B-H1): outcome unconfirmed — stays 'charging' for the resolver
   | { kind: 'skipped' }; // nothing to charge, or below the minimum charge: released
 
 /**
@@ -882,15 +1396,38 @@ async function chargeAccruedBatch(acct: BillingAccount, currency: string): Promi
       return { kind: 'definitive' };
     }
     if (isPlatformSideFailure(e)) {
-      // C3-2-6(a): a revoked platform token / permission / missing
-      // customer is not a card refusal. The batch stays 'charging' for
-      // the resolver / manual review and the location's decline backoff
-      // is NOT incremented — collection resumes as soon as the platform
-      // issue is fixed instead of days later.
+      // FB2 correction (B-H1): a Square 5xx is NOT a definitive
+      // platform refusal — the request may have reached the charge, so
+      // its outcome is UNCONFIRMED. Releasing the claim would let a
+      // later sweep retry the same fees under a FRESH batch (a new
+      // `fees-<batchId>` idempotency key), double-charging the
+      // restaurant if the 5xx'd charge had in fact landed. 5xx stays
+      // in 'charging' — the exact unknown-outcome handling below — for
+      // resolveStuckFeeCharges, which re-sends under the ORIGINAL key.
+      const status = squareStatusOf(e);
+      if (status !== null && status >= 500) {
+        console.error(
+          `[billing] accrued fee charge for location ${acct.location_id} (batch ${batchId}) got a Square ${status} — outcome unconfirmed, batch stays 'charging' for the resolver:`,
+          e,
+        );
+        return { kind: 'unknown' };
+      }
+      // C3-2-6(a) kept in part: a revoked platform token / permission /
+      // missing customer is not a card refusal, so the location's
+      // decline backoff is NOT incremented.
+      // FPA-08 M3(b) (supersedes "stays 'charging'" for 401/403/404
+      // ONLY): those statuses mean Square definitively refused the
+      // request on OUR side before the restaurant's card was charged,
+      // so stranding the batch in 'charging' only hid the fees until
+      // the 24h manual-review path. Release the claim back to 'accrued'
+      // instead — a later sweep retries it under a fresh batch (the
+      // atomic claim in this function still prevents any double-charge
+      // of rows that are actually being charged).
       console.error(
-        `[billing] PLATFORM-SIDE fee charge failure for location ${acct.location_id} (batch ${batchId}) — batch left 'charging', no backoff:`,
+        `[billing] PLATFORM-SIDE fee charge failure for location ${acct.location_id} (batch ${batchId}) — claim released back to 'accrued' for a later sweep, no backoff:`,
         e,
       );
+      await releaseFeeClaim(batchId);
       return { kind: 'platform' };
     }
     // Unknown outcome (timeout / network): the rows STAY in 'charging'
@@ -926,6 +1463,19 @@ async function chargeAccruedBatch(acct: BillingAccount, currency: string): Promi
   );
   return { kind: 'charged', cents: total };
 }
+
+/**
+ * FB2 correction (B-L5): a RELEASED platform failure (401/403/404) used
+ * to be retried on EVERY sweep — with sweeps every ~6h plus one ~60s
+ * after each deploy, a revoked platform token meant a hammering loop
+ * against a known-broken credential and a fresh error storm per run.
+ * Released platform failures now park the location for a fixed 1h
+ * cooldown (fee_charge_next_attempt_at, WITHOUT climbing the decline
+ * counter — it is not the restaurant's failure). The ordinary 6h sweep
+ * cadence is unaffected in practice; the deploy-triggered immediate
+ * re-run is what the cooldown absorbs.
+ */
+const PLATFORM_FAILURE_COOLDOWN_MS = 60 * 60 * 1000;
 
 export async function processAccruedFees(): Promise<{ locationsCharged: number; totalCents: number }> {
   // Due-selection computed in JS (portable across Postgres/pg-mem, which
@@ -991,19 +1541,29 @@ export async function processAccruedFees(): Promise<{ locationsCharged: number; 
       );
       let chargedCents = 0;
       let sawDefinitive = false;
+      let sawPlatform = false;
       for (const { currency } of currencies.rows) {
         const outcome = await chargeAccruedBatch(acct, currency);
         if (outcome.kind === 'charged') chargedCents += outcome.cents;
         else if (outcome.kind === 'definitive') sawDefinitive = true;
+        else if (outcome.kind === 'platform') sawPlatform = true;
       }
       if (sawDefinitive) await noteFailure(acct);
       if (chargedCents > 0) {
         locationsCharged += 1;
         totalCents += chargedCents;
-        if (!sawDefinitive && ((acct.fee_charge_failures ?? 0) > 0 || acct.fee_charge_next_attempt_at)) {
+        if (!sawDefinitive && !sawPlatform && ((acct.fee_charge_failures ?? 0) > 0 || acct.fee_charge_next_attempt_at)) {
           await updateAccount(row.location_id, { fee_charge_failures: 0, fee_charge_next_attempt_at: null })
             .catch((e) => console.error('[billing] could not reset fee-charge backoff:', e));
         }
+      }
+      // B-L5: park released platform failures for the cooldown. A
+      // definitive decline in the same run already set the (longer)
+      // F2-6 backoff via noteFailure — that one wins.
+      if (sawPlatform && !sawDefinitive) {
+        await updateAccount(row.location_id, {
+          fee_charge_next_attempt_at: new Date(Date.now() + PLATFORM_FAILURE_COOLDOWN_MS).toISOString(),
+        }).catch((e) => console.error('[billing] could not record platform-failure cooldown:', e));
       }
     } catch (e) {
       console.error(`[billing] processAccruedFees failed for location ${row.location_id}:`, e);
@@ -1048,9 +1608,27 @@ export async function resolveStuckFeeCharges(): Promise<{ resolved: number; manu
     if (ageMs < 15 * 60000) continue; // the original attempt may still be settling
     if (ageMs > 24 * 3600000) {
       manualReview += 1;
-      console.error(
-        `[billing] MANUAL REVIEW: fee batch ${b.batch_id} (location ${b.location_id}, ${b.total} cents) has been 'charging' for over 24h — past Square's idempotency window; verify in the Square dashboard before touching it`,
-      );
+      // FPA-08 M3(c): give the batch a DURABLE status instead of only a
+      // log line that repeats every sweep. fee_ledger.status is a
+      // free-text TEXT column (migration 011; verified: no CHECK
+      // constraint on it in any migration), so 'review' is allowed.
+      // batch_id/claimed_at are kept for traceability; the resolver
+      // only selects 'charging' rows, so a 'review' batch stops
+      // re-alerting and stays queryable for the human reviewer.
+      try {
+        await query(
+          `UPDATE fee_ledger SET status = 'review' WHERE batch_id = $1 AND status = 'charging'`,
+          [b.batch_id],
+        );
+        console.error(
+          `[billing] MANUAL REVIEW (FPA-08 M3): fee batch ${b.batch_id} (location ${b.location_id}, ${b.total} cents) has been 'charging' for over 24h — past Square's idempotency window; rows marked status='review'; verify in the Square dashboard before touching it`,
+        );
+      } catch (e) {
+        console.error(
+          `[billing] MANUAL REVIEW: fee batch ${b.batch_id} (location ${b.location_id}, ${b.total} cents) has been 'charging' for over 24h — past Square's idempotency window; verify in the Square dashboard before touching it (marking it 'review' failed):`,
+          e,
+        );
+      }
       continue;
     }
     const acct = await ensureBillingAccount(b.location_id);
