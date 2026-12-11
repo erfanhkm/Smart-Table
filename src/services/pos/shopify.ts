@@ -354,7 +354,23 @@ export const shopifyAdapter: PosAdapter = {
     };
     const type = typeMap[topic];
     if (!type || draftId == null) return [];
-    return [{ type, checkId: String(draftId), eventId: firstHeader(args.headers['x-shopify-webhook-id']), rawType: topic }];
+    // FPA-14 M3: the checkId must be the COMPOSITE ref "<shop>:<draftId>"
+    // that our checks rows store (listOpenChecks/createCheck mint it at
+    // shopify.ts's composite-id sites) — webhook matching is exact, so
+    // the old bare String(draftId) could never match a stored check.
+    // Same class of bug Clover fixed in its parseWebhookEvent (D-5):
+    // there the merchant id rides in the payload's merchants-map key;
+    // here the shop identity rides on every Shopify webhook delivery in
+    // the X-Shopify-Shop-Domain header. Without a valid shop domain the
+    // event cannot be matched to a stored check, so it is dropped
+    // rather than emitted with an unmatchable bare ref.
+    let shop: string;
+    try {
+      shop = assertShop(firstHeader(args.headers['x-shopify-shop-domain']));
+    } catch {
+      return [];
+    }
+    return [{ type, checkId: `${shop}:${String(draftId)}`, eventId: firstHeader(args.headers['x-shopify-webhook-id']), rawType: topic }];
   },
 
   getOAuthConnectUrl(state: string): string {

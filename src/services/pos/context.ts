@@ -14,7 +14,7 @@
 import { query } from '../../db.js';
 import { config } from '../../config.js';
 import { decryptSecret, encryptSecret } from '../../crypto.js';
-import { ensureFreshSquareToken } from './token-refresh.js';
+import { ensureFreshPosToken, posSupportsRefresh } from './token-refresh.js';
 import { getMenuCached } from './menu-cache.js';
 import { getAdapter } from './registry.js';
 import { assertPosType, CardCredentials, PosAdapter, PosMenuItem, PosType } from './types.js';
@@ -108,12 +108,17 @@ export async function getLocationPos(locationId: string): Promise<PosContext> {
     if (cred.rows[0].access_token_enc) token = decryptSecret(cred.rows[0].access_token_enc);
     if (cred.rows[0].card_public_token) card.publicToken = cred.rows[0].card_public_token;
     if (cred.rows[0].card_private_token_enc) card.privateToken = decryptSecret(cred.rows[0].card_private_token_enc);
-    // D-7: refresh an expired / near-expiry Square token before use —
-    // Square access tokens die ~30 days after connect and nothing else
-    // renewed them. A failed refresh falls back to the stored token (the
-    // POS call then fails visibly rather than silently skipping renewal).
-    if (token && posType === 'square') {
-      token = await ensureFreshSquareToken({
+    // D-7: refresh an expired / near-expiry token before use — Square
+    // access tokens die ~30 days after connect and nothing else renewed
+    // them. FPA-13 M1: this now fires for ANY pos_type whose adapter
+    // supports refresh (square + clover — Clover stores an expiry and a
+    // refresh token at connect time), not just square. A failed refresh
+    // falls back to the stored token (the POS call then fails visibly
+    // rather than silently skipping renewal), subject to the FPA-13 M2
+    // failure backoff in token-refresh.ts.
+    if (token && posSupportsRefresh(posType)) {
+      token = await ensureFreshPosToken({
+        posType,
         merchantId: loc.merchant_id,
         currentToken: token,
         refreshTokenEnc: cred.rows[0].refresh_token_enc,

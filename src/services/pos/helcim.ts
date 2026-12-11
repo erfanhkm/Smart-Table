@@ -35,7 +35,6 @@
 //        docs not yet reviewed).
 //   [S5] remaining amount on partially-paid DUE invoices (status stays DUE
 //        after partial payment; no explicit "remaining" field documented).
-import { createHash } from 'node:crypto';
 import { config } from '../../config.js';
 import { badRequest } from '../../http.js';
 import {
@@ -54,9 +53,6 @@ import {
 
 const API_BASE = 'https://api.helcim.com/v2';
 const NUM_ID_RE = /^\d+$/;
-
-// E-low: 60s cache for HelcimPay verify sessions (see getCardConfig).
-const helcimConfigCache = new Map<string, { config: CardPaymentConfig; expiresAt: number }>();
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyObj = any;
@@ -271,27 +267,23 @@ class HelcimAdapter implements PosAdapter {
     if (!apiToken) {
       throw badRequest('card payments are not configured for this merchant (missing Helcim API token)');
     }
-    // E-low: cache the HelcimPay session briefly — initializing a fresh
-    // provider session on every (token-bound but frequent) card-config
-    // call is wasteful and rate-limit-prone. 60s per merchant token.
-    const cacheKey = createHash('sha256').update(apiToken).digest('hex');
-    const hit = helcimConfigCache.get(cacheKey);
-    if (hit && hit.expiresAt > Date.now()) return hit.config;
+    // FPA-14 M2: NO server-side session cache. The old E-low 60s cache
+    // keyed by merchant API token handed the SAME HelcimPay
+    // checkoutToken to every guest within the window, defeating the
+    // guest page's drop-after-every-attempt rule (it deletes its cached
+    // config after each attempt, but the server handed the same token
+    // straight back). Every call now initializes a FRESH HelcimPay
+    // session, so each guest/attempt gets its own checkoutToken.
     const init: AnyObj = await hc('POST', '/helcim-pay/initialize', { paymentType: 'verify' }, apiToken);
     const checkoutToken = String(init?.checkoutToken ?? '');
     if (!checkoutToken) throw new Error('HelcimPay.js initialize returned no checkoutToken');
-    const cfg: CardPaymentConfig = {
+    return {
       provider: 'helcim',
       publishableKey: checkoutToken,
       extra: {
         helcimPayJs: 'https://secure.helcim.app/helcim-pay/services/start.js',
       },
     };
-    // F3-9: opportunistically evict expired entries so the cache Map
-    // cannot accumulate stale sessions forever.
-    for (const [k, v] of helcimConfigCache) if (v.expiresAt <= Date.now()) helcimConfigCache.delete(k);
-    helcimConfigCache.set(cacheKey, { config: cfg, expiresAt: Date.now() + 60_000 });
-    return cfg;
   }
 
   async recordExternalPayment(
