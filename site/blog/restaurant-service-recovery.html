@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Service Recovery for Restaurants | Smart Table</title>
+    <meta name="description" content="Restaurant service recovery: how an instant low-rating alert lets a manager reach an unhappy guest while they are still seated — before the public review.">
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+    <meta name="author" content="Smart Table">
+    <meta name="geo.region" content="CA-BC">
+    <meta name="geo.placename" content="Coquitlam">
+    <link rel="canonical" href="https://smarttablepay.com/blog/restaurant-service-recovery.html">
+    <meta name="theme-color" content="#0E1B2C">
+    <meta property="og:type" content="article">
+    <meta property="og:site_name" content="Smart Table">
+    <meta property="og:title" content="Service Recovery: Catching an Unhappy Guest Before the Review">
+    <meta property="og:description" content="The guest who writes the review was unhappy in your dining room first. Service recovery is what happens in that window — and why it can never be review gating.">
+    <meta property="og:url" content="https://smarttablepay.com/blog/restaurant-service-recovery.html">
+    <meta property="og:locale" content="en_CA">
+    <meta property="og:image" content="https://smarttablepay.com/og-image.jpg">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:alt" content="Smart Table — QR code table payments for restaurants. The bill, without the wait.">
+    <meta property="article:published_time" content="2026-12-19T00:00:00-07:00">
+    <meta property="article:modified_time" content="2026-12-19T00:00:00-07:00">
+    <meta property="article:author" content="Smart Table">
+    <meta property="article:section" content="Operations">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="Service Recovery: Catching an Unhappy Guest Before the Review">
+    <meta name="twitter:description" content="The guest who writes the review was unhappy in your dining room first. Service recovery is what happens in that window — and why it can never be review gating.">
+    <meta name="twitter:image" content="https://smarttablepay.com/og-image.jpg">
+    <meta name="twitter:image:alt" content="Smart Table — QR code table payments for restaurants. The bill, without the wait.">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%230E1B2C'/%3E%3Ctext x='50' y='70' font-size='54' text-anchor='middle' fill='%23F59E0B' font-family='sans-serif' font-weight='bold'%3ES%3C/text%3E%3C/svg%3E">
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+    <link rel="manifest" href="/site.webmanifest">
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "Article",
+          "@id": "https://smarttablepay.com/blog/restaurant-service-recovery.html#article",
+          "headline": "Service Recovery: Catching an Unhappy Guest Before the Review",
+          "description": "Restaurant service recovery: the window between a guest's bad moment and their public review, what an instant low-rating alert changes, how to structure recovery without blanket discounting, and why every guest must get the review link equally — no gating.",
+          "url": "https://smarttablepay.com/blog/restaurant-service-recovery.html",
+          "mainEntityOfPage": "https://smarttablepay.com/blog/restaurant-service-recovery.html",
+          "image": "https://smarttablepay.com/og-image.jpg",
+          "datePublished": "2026-12-19",
+          "dateModified": "2026-12-19",
+          "author": {
+            "@id": "https://smarttablepay.com/#organization"
+          },
+          "publisher": {
+            "@id": "https://smarttablepay.com/#organization"
+          },
+          "inLanguage": "en-CA",
+          "articleSection": "Operations",
+          "keywords": "restaurant service recovery, service recovery, unhappy guest, Google reviews, private feedback, BC restaurant, Vancouver"
+        },
+        {
+          "@type": "Organization",
+          "@id": "https://smarttablepay.com/#organization",
+          "name": "Smart Table",
+          "url": "https://smarttablepay.com/",
+          "logo": "https://smarttablepay.com/icon-512.png",
+          "email": "info@smarttablepay.com",
+          "description": "Smart Table is a QR code table payment system for restaurants. Guests scan a table QR code, split and pay the bill from their phone browser — no app download, no account — while staff watch every table's state live.",
+          "address": {
+            "@type": "PostalAddress",
+            "addressLocality": "Coquitlam",
+            "addressRegion": "BC",
+            "addressCountry": "CA"
+          },
+          "areaServed": {
+            "@type": "AdministrativeArea",
+            "name": "Metro Vancouver"
+          }
+        },
+        {
+          "@type": "FAQPage",
+          "mainEntity": [
+            {
+              "@type": "Question",
+              "name": "What is service recovery in a restaurant?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Service recovery is what a restaurant does when it learns a guest is unhappy while there is still time to act — ideally while the guest is still seated. It means hearing the problem promptly, acknowledging it specifically, and fixing what can be fixed in the moment. It is different from replying to a public review afterwards: by then the guest has left, and the only audience for your response is future guests."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Is it OK to ask an unhappy guest not to leave a bad review?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "No. Never condition a fix, a comp or any gesture on a guest changing or withholding a review, and never steer only happy guests toward your public review page. Google's policy prohibits selectively soliciting positive reviews and discouraging negative ones. Fix the experience because the guest deserves it; what they later write is theirs. Every guest should be offered the public review link and the private feedback channel equally."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Should we comp the meal to recover an unhappy guest?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Not automatically. Start by acknowledging the specific failure and fixing what is fixable — a refired dish, a removed item, an honest explanation. Blanket discounting trains guests to expect that unhappiness pays, and it hides the patterns you should be fixing. Give the duty manager a clear, bounded authority decided in advance, spend it on the failure rather than the mood, and log what happened so repeat problems surface."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "How do low-rating alerts work without review gating?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "The difference is who gets asked. In a gating setup, unhappy guests are quietly routed away from the public review page. In an equal-ask setup, every guest is offered the public Google review link and the private feedback channel on the same terms — and a low private rating additionally alerts the team instantly, while the guest is still in the building, so a manager can help. The private channel adds a recovery chance; it never replaces the public ask."
+              }
+            }
+          ]
+        },
+        {
+          "@type": "BreadcrumbList",
+          "itemListElement": [
+            {
+              "@type": "ListItem",
+              "position": 1,
+              "name": "Home",
+              "item": "https://smarttablepay.com/"
+            },
+            {
+              "@type": "ListItem",
+              "position": 2,
+              "name": "Blog",
+              "item": "https://smarttablepay.com/blog/"
+            },
+            {
+              "@type": "ListItem",
+              "position": 3,
+              "name": "Service Recovery",
+              "item": "https://smarttablepay.com/blog/restaurant-service-recovery.html"
+            }
+          ]
+        }
+      ]
+    }
+    </script>
+    <link rel="dns-prefetch" href="https://static.cloudflareinsights.com">
+    <link href="/fonts/fonts.css" rel="stylesheet">
+    <style>
+        :root { --navy: #0E1B2C; --navy-dark: #08101C; --paper: #FAF8F4; --card-bg: #FFFFFF; --text-main: #1E293B; --text-muted: #64748B; --border: #E2E8F0; --blue: #2F80ED; --amber: #F59E0B; --green: #16A34A; --gold: #B45309; --gold-hover: #92400E; --gold-soft: #FEF3C7; }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: Inter, system-ui, -apple-system, sans-serif; }
+        body { background: var(--paper); color: var(--text-main); line-height: 1.6; font-size: 1rem; }
+        :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+        .skip-link { position: absolute; left: -9999px; top: 0; background: var(--navy); color: #fff; padding: 10px 16px; z-index: 200; border-radius: 0 0 8px 0; }
+        .skip-link:focus { left: 0; }
+        header { background: var(--navy); color: white; padding: 18px 40px; display: flex; justify-content: space-between; align-items: center; position: sticky; top: 0; z-index: 100; border-bottom: 1px solid rgba(255,255,255,0.08); }
+        .brand { font-size: 1.3rem; font-weight: 700; letter-spacing: -0.025em; display: flex; align-items: center; gap: 6px; text-decoration: none; color: white; }
+        .brand span { color: var(--amber); }
+        .nav-links { display: flex; align-items: center; gap: 30px; }
+        .nav-links a { color: #94A3B8; text-decoration: none; font-size: 0.95rem; font-weight: 500; transition: color 0.2s; }
+        .nav-links a:hover { color: white; }
+        .nav-links a[aria-current="page"] { color: white; }
+        .nav-cta { background: var(--gold); color: white; padding: 10px 20px; border-radius: 8px; font-weight: 600; text-decoration: none; font-size: 0.95rem; transition: background 0.2s; white-space: nowrap; }
+        .nav-cta:hover { background: var(--gold-hover); }
+        .nav-login { color: #94A3B8; text-decoration: none; font-size: 0.95rem; font-weight: 500; white-space: nowrap; }
+        .nav-login:hover { color: white; }
+        @media(max-width: 900px) { .nav-links { display: none; } header .nav-cta { display: none; } header { padding: 16px 20px; } }
+        .nav-toggle-input { position: absolute; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+        .nav-toggle { display: none; cursor: pointer; padding: 8px 4px; }
+        .nav-toggle-input:focus-visible ~ .nav-toggle { outline: 2px solid var(--blue); outline-offset: 2px; }
+        .nav-toggle span { display: block; width: 22px; height: 2px; background: #fff; border-radius: 2px; margin: 5px 0; }
+        .mobile-menu { display: none; }
+        @media(max-width: 900px) { .nav-toggle { display: block; } .nav-toggle-input:checked ~ .mobile-menu { display: flex; position: absolute; top: 100%; left: 0; right: 0; background: var(--navy); flex-direction: column; padding: 8px 20px 20px; border-bottom: 1px solid rgba(255,255,255,0.08); box-shadow: 0 12px 24px rgba(0,0,0,0.25); z-index: 99; } .nav-toggle-input:checked ~ .mobile-menu a { color: #94A3B8; text-decoration: none; font-size: 1rem; font-weight: 500; padding: 12px 0; border-bottom: 1px solid rgba(255,255,255,0.06); } .nav-toggle-input:checked ~ .mobile-menu a:hover { color: #fff; } .nav-toggle-input:checked ~ .mobile-menu .nav-cta { display: block; text-align: center; margin-top: 12px; padding: 12px 20px; border-bottom: none; } }
+        section { padding: 90px 20px; }
+        .container { max-width: 1100px; margin: 0 auto; }
+        .article-hero { background: var(--navy); color: white; padding: 64px 20px 54px; text-align: center; }
+        .article-hero .crumbs { font-size: 0.85rem; color: #94A3B8; margin-bottom: 18px; }
+        .article-hero .crumbs a { color: #94A3B8; text-decoration: none; }
+        .article-hero .crumbs a:hover { color: white; }
+        .article-hero h1 { font-size: clamp(1.9rem, 5.5vw, 2.7rem); font-weight: 800; letter-spacing: -0.02em; line-height: 1.2; max-width: 820px; margin: 0 auto 16px; }
+        .article-hero .standfirst { color: #CBD5E1; max-width: 700px; margin: 0 auto 18px; font-size: 1.08rem; }
+        .article-hero .hero-meta { font-size: 0.88rem; color: #94A3B8; }
+        .article-hero .hero-meta span { color: var(--amber); font-weight: 600; }
+        .article-card { background: white; border: 1px solid var(--border); border-radius: 20px; padding: 48px; max-width: 820px; margin: 0 auto; box-shadow: 0 10px 30px rgba(0,0,0,0.02); }
+        .article-body p { margin-bottom: 16px; font-size: 1.02rem; }
+        .article-body h2 { font-size: 1.55rem; font-weight: 800; color: var(--navy); letter-spacing: -0.01em; line-height: 1.3; margin: 42px 0 14px; }
+        .article-body h2:first-of-type { margin-top: 6px; }
+        .article-body h3 { font-size: 1.15rem; font-weight: 700; color: var(--navy); margin: 26px 0 10px; }
+        .article-body ul, .article-body ol { margin: 0 0 16px 22px; }
+        .article-body li { margin-bottom: 8px; }
+        .article-body a { color: var(--blue); }
+        .article-body strong { color: var(--navy); }
+        .article-body table { width: 100%; border-collapse: collapse; margin: 20px 0; font-size: 0.95rem; }
+        .article-body th, .article-body td { border: 1px solid var(--border); padding: 10px 12px; text-align: left; vertical-align: top; }
+        .article-body th { background: var(--paper); color: var(--navy); }
+        .callout { background: var(--gold-soft); border: 1px solid #FDE68A; border-radius: 14px; padding: 24px 26px; margin: 30px 0; }
+        .callout h2, .callout h3 { margin-top: 0; }
+        .callout p:last-child { margin-bottom: 0; }
+        .faq-list { display: flex; flex-direction: column; gap: 16px; margin-top: 20px; }
+        .faq-item { background: var(--paper); border: 1px solid var(--border); border-radius: 14px; padding: 24px; }
+        .faq-item h3 { font-size: 1.05rem; font-weight: 700; color: var(--navy); margin: 0 0 8px; }
+        .faq-item p { color: var(--text-muted); font-size: 0.97rem; margin-bottom: 0; }
+        .article-author { border-top: 1px solid var(--border); margin-top: 44px; padding-top: 22px; color: var(--text-muted); font-size: 0.92rem; }
+        .article-author strong { color: var(--navy); }
+        footer { background: var(--navy-dark); color: #94A3B8; padding: 50px 20px; text-align: center; font-size: 0.9rem; border-top: 1px solid rgba(255,255,255,0.08); }
+        .footer-content { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; align-items: center; }
+        .footer-contact-block { font-weight: 500; color: white; }
+        .footer-contact-block a { color: var(--amber); text-decoration: none; }
+        @media(max-width: 600px) { header { padding: 14px 16px; } section { padding: 56px 16px; } .article-card { padding: 28px 20px; } }
+        @media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+    </style>
+<!-- Cloudflare Web Analytics --><script type='module' src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "50093eb2d5dc4982bad58e9e46723827"}'></script><!-- End Cloudflare Web Analytics -->
+</head>
+<body>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <header>
+        <a href="/" class="brand">Smart Table<span>.</span></a>
+        <nav class="nav-links" aria-label="Main">
+            <a href="/#product">Product</a>
+            <a href="/#device">Device</a>
+            <a href="/demo">Live demo</a>
+            <a href="/owner-demo">Owner demo</a>
+            <a href="/#roi">Savings</a>
+            <a href="/#pricing">Pricing</a>
+            <a href="/#partner">Founding program</a>
+            <a href="/#faq">FAQ</a>
+            <a href="/blog/" aria-current="page">Blog</a>
+        </nav>
+        <input type="checkbox" id="nav-toggle" class="nav-toggle-input">
+        <label for="nav-toggle" class="nav-toggle" aria-label="Menu"><span></span><span></span><span></span></label>
+        <nav class="mobile-menu" aria-label="Mobile">
+            <a href="/#product">Product</a>
+            <a href="/#device">Device</a>
+            <a href="/demo">Live demo</a>
+            <a href="/owner-demo">Owner demo</a>
+            <a href="/#roi">Savings</a>
+            <a href="/#pricing">Pricing</a>
+            <a href="/#partner">Founding program</a>
+            <a href="/#faq">FAQ</a>
+            <a href="/blog/">Blog</a>
+            <a href="/#partner" class="nav-cta">Join the founding program</a>
+        </nav>
+        <a href="/#partner" class="nav-cta">Join the founding program</a>
+        <a href="https://portal.smarttablepay.com/portal" class="nav-login">Restaurant login</a>
+    </header>
+    <main id="main">
+    <!-- WORKING NOTES (not visible): Sources — Google Maps user-generated content policy prohibits merchants from selectively soliciting positive reviews and from discouraging negative reviews ("review gating"), verified 2026-12-17 via Google policy summaries; private feedback offered IN ADDITION TO the public review link is compliant. Product facts from smarttablepay.com home page pricing section: every guest is offered a public Google review and private feedback; low ratings alert the team instantly. No statistics used anywhere in this draft. -->
+    <div class="article-hero">
+        <div class="crumbs"><a href="/">Home</a> &nbsp;›&nbsp; <a href="/blog/">Blog</a> &nbsp;›&nbsp; Operations</div>
+        <h1>Service Recovery: Catching an Unhappy Guest Before the Review</h1>
+        <p class="standfirst">The one-star review you read on Tuesday was written by someone who was unhappy in your dining room on Saturday — while they were still in the building, still seated, still reachable. Service recovery is everything that happens in that window, and it closes faster than most owners think.</p>
+        <div class="hero-meta">By the <span>Smart Table team</span> · <time datetime="2026-12-19">December 19, 2026</time> · 10 min read</div>
+    </div>
+
+    <section>
+        <div class="container">
+            <article class="article-card article-body">
+                <p>Every owner knows the sequence. A guest has a bad night — a long wait, a dish that missed, a server stretched across too many tables. Nothing is said at the table. The bill is paid politely. Two days later the experience shows up as a public review, written in the past tense, where your only available move is a reply that every future guest will read.</p>
+                <p>What is easy to miss is that the review was the <em>second</em> chance to hear about the problem, not the first. The first chance was the meal itself, while the guest was still in the room and the problem was still fixable. Service recovery is the discipline of using that first chance: hearing that a guest is unhappy in time to do something about it, and having a structure ready so the response is calm and consistent instead of improvised. This guide walks through the window, why owners usually hear about problems last, what a good recovery actually looks like, and the one rule that keeps the whole thing honest.</p>
+
+                <h2>The window: minutes while they are seated, nothing once they leave</h2>
+                <p>Think of a bad experience as having two timelines. On the first, the guest is still at the table. The kitchen can refire a dish. A manager can stop by, hear what happened, and make it right in a way the guest can see. The evening can still end well — sometimes better than an uneventful one, because the guest watched the house care.</p>
+                <p>On the second timeline, the guest has gone home. The experience has hardened into a story, and the story gets told where it does the most damage: a public review, written for strangers, permanent in a way a rough Friday service never is. Between those two timelines there is a short window — roughly, the end of the meal — and almost everything about service recovery is really about whether you learn about the problem inside that window or outside it.</p>
+                <p>This is also why the end of the meal matters so much more than its duration suggests. We made the same point from the cost side in <a href="/blog/the-payment-wait-cost.html">how much slow payment costs your restaurant</a>: the final minutes are the ones guests carry out the door and use to summarise the whole visit. A problem surfaced and handled in those minutes becomes part of a good ending. The same problem discovered on Tuesday becomes the whole story.</p>
+
+                <h2>Why owners are usually the last to know</h2>
+                <p>If the window is so valuable, why do most problems slip through it? Mostly because the natural channels are weaker than they look:</p>
+                <ul>
+                    <li><strong>Guests rarely complain to the person serving them.</strong> It feels confrontational, the server may be the problem, and most people would rather leave quietly than make a scene over a cold entrée. Silence at the table is not the same as satisfaction.</li>
+                    <li><strong>The check-in question is easy to deflect.</strong> "How is everything?" asked at a run, halfway to another table, gets the answer it invites: "Fine." A guest with a real complaint needs a channel that does not require them to flag someone down and perform the complaint in public.</li>
+                    <li><strong>The bill moment is rushed.</strong> By the time the cheque arrives, the guest has mentally left. Feedback that requires effort at that point simply does not happen — unless the channel is already in front of them, private, and takes seconds.</li>
+                </ul>
+                <p>So the review becomes the complaint channel of last resort: private to write, public to read, and far too late to fix anything. Owners who only learn from reviews are running their quality control on the second timeline. The fix is not thicker skin or faster replies. It is a feedback channel that reaches the guest inside the window, privately, at the one moment you know they are paying attention — the payment itself.</p>
+
+                <h2>What a good recovery actually looks like</h2>
+                <p>Recovery is not a script and it is definitely not a discount reflex. In the rooms that do it well, it has a consistent shape:</p>
+                <ol>
+                    <li><strong>Someone senior hears about it fast.</strong> The alert — however it arrives — goes to a manager or senior server who can actually act, not into an inbox someone checks on Monday.</li>
+                    <li><strong>They go to the table while the guest is still there.</strong> Not to argue, and not to audit the complaint, but to hear it in person. Being believed is most of what the guest wants.</li>
+                    <li><strong>The acknowledgement is specific.</strong> "I'm sorry your main took forty minutes" lands. "Sorry about that" does not. Name the failure; it proves the guest was actually heard.</li>
+                    <li><strong>The fix matches the failure.</strong> A wrong dish gets refired or removed. A ruined occasion gets a genuine gesture. A long wait gets honesty about why. The response should feel proportionate to what went wrong, not like a coupon.</li>
+                    <li><strong>Nothing is asked in return.</strong> Recovery is never conditioned on the guest changing, softening or withholding a review. The moment a fix comes with a request attached, it stops being hospitality and becomes negotiation — and guests can tell the difference.</li>
+                </ol>
+                <p>Notice what is not on that list: speed-reading the guest's star rating and performing for it. The manager's job at the table is the same job it has always been — look after the guest. The only thing that changes is that they get to do it while it still matters.</p>
+
+                <h2>Structure it, or it will not survive a busy Friday</h2>
+                <p>Good intentions collapse under a full room unless the structure is decided in advance. Four pieces are enough:</p>
+                <ul>
+                    <li><strong>Bounded authority.</strong> Decide, on a calm afternoon, what the duty manager may do without phoning you: remove an item, refire a dish, comp a dessert, take a percentage off a cheque. Write the boundary down. Recovery improvised at the edge of someone's authority either stalls ("let me check") or overreaches.</li>
+                    <li><strong>A named owner per shift.</strong> Alerts that belong to everyone belong to no one. Each shift, one person carries recovery — usually the manager or senior server — and the team knows who it is.</li>
+                    <li><strong>A log, however simple.</strong> Date, table, what happened, what was done. Two minutes to write, and after a month it stops being a list of apologies and becomes operations data.</li>
+                    <li><strong>A weekly look at the patterns.</strong> One bad night is weather. The same dish, the same section, the same Saturday rush appearing again and again is a system asking to be fixed — a station understaffed, a menu item the kitchen cannot execute at volume, a section too big for one server. Recovery fixes guests one at a time; the log is how you stop needing so much of it.</li>
+                </ul>
+                <p>And a word on discounting: blanket comping feels generous and quietly does damage. It trains the room to expect that unhappiness pays, it hides the patterns the log should expose (a comped problem looks identical to a solved one), and it is usually aimed at the wrong target — most unhappy guests wanted to be heard and fed properly, not to negotiate. Spend authority on the specific failure, not on the guest's mood.</p>
+
+                <h2>The honesty rule: recovery is not review gating</h2>
+                <p>There is a version of all this that crosses a line, and it is worth naming precisely because it is sold aggressively: <strong>review gating</strong> — asking guests how they feel first, sending the happy ones to Google and routing the unhappy ones to a private form the public never sees. It inflates a rating while hollowing out everything the rating is supposed to mean.</p>
+                <p>It is also against the rules. Google's content policy for business reviews prohibits merchants from selectively soliciting positive reviews and from discouraging or prohibiting negative ones — which is a plain description of gating. A private feedback channel is entirely legitimate; what makes it gating is offering it <em>instead of</em> the public review link to guests who seem unhappy. Offered to everyone, alongside the public link, it is simply good service.</p>
+                <p>The practical rule for your house is one sentence long: <strong>every guest gets the same ask.</strong> Every guest is offered the public review link and the private feedback channel equally, whatever their rating, whatever their mood. Private feedback exists so you can fix problems and learn; the public link exists because it belongs to the guest. Keep those two purposes separate and the system stays honest — and, not incidentally, your rating starts to mean something again, because it reflects all of your guests rather than a filtered slice of them.</p>
+
+                <h2>Where Smart Table fits</h2>
+                <p>Smart Table is built around exactly that separation. When a guest pays from their phone — the flow described in our pillar guide to <a href="/blog/qr-code-payment-restaurants-guide.html">QR code payment for restaurants</a> — every guest is offered both a public Google review and private feedback, equally, with no filtering by rating. If a guest leaves a low rating in the private channel, it <strong>alerts your team instantly</strong>, while the guest is still at the table and the window is still open. Your manager gets the first timeline instead of the second one.</p>
+                <p>That is the whole mechanism, stated plainly: an equal ask, a private channel, an instant alert. What your team does with the alert — the acknowledgement, the fix, the log — is the hospitality part, and it stays yours. You can watch the guest side in the <a href="/demo">live demo</a> and the owner side in the <a href="/owner-demo">owner demo</a>, and the buyer questions worth asking any vendor, us included, are collected in <a href="/blog/qr-ordering-system-canada.html">how to choose a QR ordering system in Canada</a>.</p>
+
+                <div class="callout">
+                    <h2>Put a recovery window in your dining room</h2>
+                    <p>Smart Table is onboarding <strong>Founding Pilot</strong> restaurants in Metro Vancouver: <strong>Starter free for 30 days, no card required</strong> — every guest offered a Google review and private feedback, low ratings alerting your team instantly, guests ordering and paying from their own phones. See <a href="/#pricing">pricing</a> in CAD, try the <a href="/demo">live demo</a>, or <a href="/#partner">apply for the Founding Pilot here</a>.</p>
+                </div>
+
+                <h2>Frequently asked questions</h2>
+                <div class="faq-list">
+                    <div class="faq-item">
+                        <h3>What is service recovery in a restaurant?</h3>
+                        <p>Service recovery is what a restaurant does when it learns a guest is unhappy while there is still time to act — ideally while the guest is still seated. It means hearing the problem promptly, acknowledging it specifically, and fixing what can be fixed in the moment. It is different from replying to a public review afterwards: by then the guest has left, and the only audience for your response is future guests.</p>
+                    </div>
+                    <div class="faq-item">
+                        <h3>Is it OK to ask an unhappy guest not to leave a bad review?</h3>
+                        <p>No. Never condition a fix, a comp or any gesture on a guest changing or withholding a review, and never steer only happy guests toward your public review page. Google's policy prohibits selectively soliciting positive reviews and discouraging negative ones. Fix the experience because the guest deserves it; what they later write is theirs. Every guest should be offered the public review link and the private feedback channel equally.</p>
+                    </div>
+                    <div class="faq-item">
+                        <h3>Should we comp the meal to recover an unhappy guest?</h3>
+                        <p>Not automatically. Start by acknowledging the specific failure and fixing what is fixable — a refired dish, a removed item, an honest explanation. Blanket discounting trains guests to expect that unhappiness pays, and it hides the patterns you should be fixing. Give the duty manager a clear, bounded authority decided in advance, spend it on the failure rather than the mood, and log what happened so repeat problems surface.</p>
+                    </div>
+                    <div class="faq-item">
+                        <h3>How do low-rating alerts work without review gating?</h3>
+                        <p>The difference is who gets asked. In a gating setup, unhappy guests are quietly routed away from the public review page. In an equal-ask setup, every guest is offered the public Google review link and the private feedback channel on the same terms — and a low private rating additionally alerts the team instantly, while the guest is still in the building, so a manager can help. The private channel adds a recovery chance; it never replaces the public ask.</p>
+                    </div>
+                </div>
+
+                <div class="article-author">
+                    <p><strong>About the authors.</strong> The Smart Table team builds QR table payment for independent restaurants in Metro Vancouver, BC. Questions or corrections: <a href="mailto:info@smarttablepay.com">info@smarttablepay.com</a>. More guides on the <a href="/blog/">Smart Table blog</a>.</p>
+                </div>
+            </article>
+        </div>
+    </section>
+    </main>
+    <footer>
+        <div class="footer-content">
+            <div class="footer-contact-block">
+                QR code table payments for restaurants &nbsp;·&nbsp; Metro Vancouver, BC &nbsp;·&nbsp; <a href="mailto:info@smarttablepay.com">info@smarttablepay.com</a> &nbsp;·&nbsp; <a href="https://www.instagram.com/smarttablepay" target="_blank" rel="noopener">Instagram</a> &nbsp;·&nbsp; <a href="https://www.youtube.com/@smarttablepay" target="_blank" rel="noopener">YouTube</a>
+            </div>
+            <p><a href="/privacy.html" style="color: #94A3B8; text-decoration: none;">Privacy Policy</a> &nbsp;·&nbsp; <a href="/terms.html" style="color: #94A3B8; text-decoration: none;">Terms of Service</a> &nbsp;·&nbsp; <a href="/blog/" style="color: #94A3B8; text-decoration: none;">Blog</a></p>
+            <p>&copy; 2026 smarttablepay · Metro Vancouver, BC</p>
+        </div>
+    </footer>
+</body>
+</html>
